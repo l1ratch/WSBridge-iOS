@@ -328,10 +328,11 @@ final class FakeTLSMTProtoClient {
         initBytes[60] = UInt8(dcU & 0xFF)
         initBytes[61] = UInt8((dcU >> 8) & 0xFF)
 
-        txCipher.fastForward(56)
-        guard let encTail = txCipher.update(Data(initBytes[56..<64])) else { return nil }
-        let tailBytes = [UInt8](encTail)
-        for i in 0..<8 { initBytes[56 + i] = tailBytes[i] }
+        // Шифруем все 64 байта одним блочно-выровненным вызовом (4 × 16B),
+        // чтобы CommonCrypto CTR гарантированно остался ровно на смещении 64.
+        guard let fullEnc = txCipher.update(Data(initBytes)) else { return nil }
+        let encBytes = [UInt8](fullEnc)
+        for i in 0..<8 { initBytes[56 + i] = encBytes[56 + i] }
 
         // txCipher теперь ровно на позиции 64; rxCipher на позиции 0.
         self.proxyTxCipher = txCipher
