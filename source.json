@@ -7,10 +7,10 @@
       "name": "WSBridge",
       "bundleIdentifier": "com.l1ratch.WSBridge",
       "developerName": "l1ratch",
-      "version": "0.3.55",
-      "versionDate": "2026-12-25T20:56:03Z",
-      "versionDescription": "preview build 55",
-      "size": 3997358,
+      "version": "0.3.56",
+      "versionDate": "2026-12-25T21:11:39Z",
+      "versionDescription": "preview build 56",
+      "size": 3997390,
       "downloadURL": "https://l1ratch.github.io/WSBridge-iOS/wsb.ipa",
       "localizedDescription": "IP-over-WebSocket relay для iOS. Неподписанный IPA — GBox подпишет при установке."
     }
