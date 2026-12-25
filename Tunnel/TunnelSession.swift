@@ -293,6 +293,12 @@ class TunnelSession {
             }
             let rest = tgPending.suffix(from: InitParser.handshakeLen)
             fakeTLSClient = client
+            // Критично: кладём `rest` в `pendingPlain` СРАЗУ после создания клиента,
+            // ДО прихода следующего TCP-сегмента. Раньше `rest` уходил только в `onReady`,
+            // из-за чего на многосегментных соединениях (c0) второй пакет обгонял первый!
+            if !rest.isEmpty {
+                client.sendClientBytes(Data(rest))
+            }
             let tag = fragmentEnabled ? "ee+frag" : "ee"
             postEvent("tg_try:c\(connId):\(tag):\(ep.host):\(ep.port)")
             client.start(
@@ -301,9 +307,6 @@ class TunnelSession {
                     self.queue.async {
                         guard !self.dead else { client.close(); return }
                         self.postEvent("tg_up:c\(self.connId):\(tag)")
-                        if !rest.isEmpty {
-                            client.sendClientBytes(Data(rest))
-                        }
                     }
                 },
                 onData: { [weak self] data in
@@ -312,6 +315,7 @@ class TunnelSession {
                         guard !self.dead, !data.isEmpty else { return }
                         if !self.tgProxyFirstData {
                             self.tgProxyFirstData = true
+                            self.tgPending = Data()
                             let rtt = self.tgProxyConnectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
                             FrontHealthRegistry.recordSuccess(ep.healthKey, transport: tag, rttMs: rtt, networkProfile: self.networkProfile)
                         }

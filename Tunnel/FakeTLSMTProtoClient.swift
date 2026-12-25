@@ -200,6 +200,7 @@ final class FakeTLSMTProtoClient {
                 if !buffered.isEmpty, let enc = self.proxyTxCipher?.update(buffered) {
                     out.append(Self.wrapTLSRecords(enc))
                 }
+                EventLog.append("ft:tx:buf=\(buffered.count)B:dc=\(self.dcIdxRaw):p=0x\(String(self.protoTag, radix: 16))")
                 conn.send(content: out, completion: .contentProcessed { [weak self] sendErr in
                     guard let self, !self.closed else { return }
                     if let sendErr {
