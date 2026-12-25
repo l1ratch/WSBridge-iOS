@@ -32,7 +32,7 @@ jobs:
     # workflow на такие пуши. Плюс [skip ci] в сообщении коммита.
     # Эта проверка — третий уровень защиты от рекурсии.
     if: github.actor != 'github-actions[bot]'
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
         with:
