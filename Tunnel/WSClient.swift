@@ -121,6 +121,12 @@ final class WSClient {
         FrontHealthRegistry.recordSuccess(host)
     }
 
+    /// Сбрасывает runtime-баны (например, при смене сети Wi-Fi ↔ Cellular).
+    static func resetRuntimeBans() {
+        healthLock.lock(); defer { healthLock.unlock() }
+        deadUntil.removeAll()
+    }
+
     // MARK: - Адаптивный выбор транспорта (порт cf_websocket.py, tg-ws-proxy 1.12.0)
     //
     // Апстрим добавил авто-fallback TLS↔plain по таймауту. У нас каскад уже

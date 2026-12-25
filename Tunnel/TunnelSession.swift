@@ -37,6 +37,22 @@ class TunnelSession {
     /// Тумблеры каскада kws: TLS-first и отключение CF-фронтов.
     let tlsFirst: Bool
     let frontsDisabled: Bool
+    /// Новый основной режим для Telegram: FakeTLS MTProto (`ee`) и SOCKS5 с фрагментацией.
+    let tgProxies: [ProxyEndpoint]
+    let fragmentEnabled: Bool
+    let fragmentDelayPreset: HandshakeFragmenter.DelayPreset
+    /// Отдельно включаемые резервные / устаревшие транспорты (по умолчанию выключены).
+    let legacyRelayEnabled: Bool
+    let legacyWorkerEnabled: Bool
+    let legacyKwsEnabled: Bool
+    let networkProfile: String
+    private var tgProxyAttemptIndex = 0
+    private var tgOrderedProxies: [ProxyEndpoint] = []
+    private var tgProxyStarted = false
+    private var tgProxyFirstData = false
+    private var tgProxyConnectStartedAt: Date?
+    private var fakeTLSClient: FakeTLSMTProtoClient?
+    private var tgPending = Data()
     let bridge: LWIPBridge
     let queue: DispatchQueue
     private var ws: WSClient?
@@ -63,7 +79,14 @@ class TunnelSession {
          relayHost: String? = nil,
          relayKey: String? = nil,
          tlsFirst: Bool = false,
-         frontsDisabled: Bool = false) {
+         frontsDisabled: Bool = false,
+         tgProxies: [ProxyEndpoint] = [],
+         fragmentEnabled: Bool = true,
+         fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto,
+         legacyRelayEnabled: Bool = false,
+         legacyWorkerEnabled: Bool = false,
+         legacyKwsEnabled: Bool = false,
+         networkProfile: String = "unknown") {
         self.connId = connId
         self.dcIP = dcIP
         self.workerDomain = workerDomain
@@ -78,6 +101,13 @@ class TunnelSession {
         self.relayKey = relayKey
         self.tlsFirst = tlsFirst
         self.frontsDisabled = frontsDisabled
+        self.tgProxies = tgProxies
+        self.fragmentEnabled = fragmentEnabled
+        self.fragmentDelayPreset = fragmentDelayPreset
+        self.legacyRelayEnabled = legacyRelayEnabled
+        self.legacyWorkerEnabled = legacyWorkerEnabled
+        self.legacyKwsEnabled = legacyKwsEnabled
+        self.networkProfile = networkProfile
         // FakeIP-сессия уже знает домен — SNI-парсер ей не нужен.
         // Исключение: режим воркера (sniProxyUnconditional) — там SNI нужен,
         // чтобы достать имя для CONNECT.
@@ -152,19 +182,46 @@ class TunnelSession {
             sendToProxy(data)
             return
         }
-        // WSBridge Relay: домен + ключ заданы — сырой поток на релей.
-        // Релей сам парсит init (оригинальный формат tg-ws-proxy), узнаёт DC
-        // и ходит к kws по IPv6. Клиенту сплиттер не нужен: сервер режет сам.
-        if let rh = relayHost, let rk = relayKey, !rh.isEmpty, !rk.isEmpty {
+        // Новый основной режим для Telegram: пул FakeTLS MTProto (`ee`) и SOCKS5 с фрагментацией.
+        if !tgProxies.isEmpty {
+            if let ft = fakeTLSClient {
+                ft.sendClientBytes(data)
+                return
+            }
+            if let ps = proxyStream {
+                EventLog.upBytes += UInt64(data.count)
+                ps.send(data) { [weak self] err in
+                    if err != nil { self?.queue.async { self?.handleProxyFailure() } }
+                }
+                return
+            }
+            tgPending.append(data)
+            if !tgProxyStarted {
+                tgProxyStarted = true
+                startNextTGProxy(allowLegacyFallback: true)
+            }
+            return
+        }
+        handleLegacyTelegramData(data)
+    }
+
+    private func handleLegacyTelegramData(_ data: Data) {
+        // WSBridge Relay (отдельно включаемая резервная опция).
+        if legacyRelayEnabled, let rh = relayHost, let rk = relayKey, !rh.isEmpty, !rk.isEmpty {
             if !wsConnected { startRelay(host: rh, key: rk) }
             forwardToWS(data)
             return
         }
-        // Pipe-режим: собственный CF worker пользователя. Без init-парсинга и
-        // сплиттера — сырой поток в WS, worker домостит его до DC:443.
-        if workerDomain != nil {
+        // Pipe-режим через CF worker (отдельно включаемая устаревшая опция).
+        if legacyWorkerEnabled, workerDomain != nil {
             if !wsConnected { startPipe() }
             forwardToWS(data)
+            return
+        }
+        // Старый kws-каскад (отдельно включаемая устаревшая опция).
+        guard legacyKwsEnabled else {
+            postEvent("tg:no_transport:c\(connId)")
+            bridge.close(connId: connId)
             return
         }
         if !initParsed {
@@ -185,6 +242,139 @@ class TunnelSession {
             }
         } else {
             forwardToWS(data)
+        }
+    }
+
+    private func startNextTGProxy(allowLegacyFallback: Bool) {
+        guard !dead else { return }
+        if tgOrderedProxies.isEmpty {
+            let keys = tgProxies.map(\.healthKey)
+            let (orderedKeys, _) = FrontHealthRegistry.orderAndFilter(keys)
+            let ordered = orderedKeys.compactMap { k in tgProxies.first(where: { $0.healthKey == k }) }
+            tgOrderedProxies = ordered.isEmpty ? tgProxies : ordered
+        }
+        guard tgProxyAttemptIndex < tgOrderedProxies.count else {
+            if allowLegacyFallback && (legacyRelayEnabled || legacyWorkerEnabled || legacyKwsEnabled) {
+                let buffered = tgPending
+                tgPending = Data()
+                if !buffered.isEmpty {
+                    handleLegacyTelegramData(buffered)
+                    return
+                }
+            }
+            postEvent("tg_proxy_all_failed:c\(connId)")
+            bridge.close(connId: connId)
+            return
+        }
+        let ep = tgOrderedProxies[tgProxyAttemptIndex]
+        tgProxyAttemptIndex += 1
+        tgProxyFirstData = false
+        tgProxyConnectStartedAt = Date()
+
+        switch ep.kind {
+        case .mtprotoFakeTLS:
+            guard tgPending.count >= InitParser.handshakeLen else {
+                tgProxyAttemptIndex -= 1
+                tgProxyStarted = false
+                return
+            }
+            let initData = Data(tgPending.prefix(InitParser.handshakeLen))
+            guard let parsed = InitParser.parse(initData),
+                  let client = FakeTLSMTProtoClient(
+                    endpoint: ep,
+                    clientInit: initData,
+                    parsedInit: parsed,
+                    fragmentEnabled: fragmentEnabled,
+                    delayPreset: fragmentDelayPreset
+                  ) else {
+                FrontHealthRegistry.recordFailure(ep.healthKey, transport: "mtproto_faketls", networkProfile: networkProfile)
+                startNextTGProxy(allowLegacyFallback: allowLegacyFallback)
+                return
+            }
+            let rest = tgPending.suffix(from: InitParser.handshakeLen)
+            fakeTLSClient = client
+            let tag = fragmentEnabled ? "ee+frag" : "ee"
+            postEvent("tg_try:c\(connId):\(tag):\(ep.host):\(ep.port)")
+            client.start(
+                onReady: { [weak self] in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard !self.dead else { client.close(); return }
+                        self.postEvent("tg_up:c\(self.connId):\(tag)")
+                        if !rest.isEmpty {
+                            client.sendClientBytes(Data(rest))
+                        }
+                    }
+                },
+                onData: { [weak self] data in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard !self.dead, !data.isEmpty else { return }
+                        if !self.tgProxyFirstData {
+                            self.tgProxyFirstData = true
+                            let rtt = self.tgProxyConnectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
+                            FrontHealthRegistry.recordSuccess(ep.healthKey, transport: tag, rttMs: rtt, networkProfile: self.networkProfile)
+                        }
+                        EventLog.wsDown += UInt64(data.count)
+                        _ = self.writeOrQueue(data)
+                    }
+                },
+                onClose: { [weak self] in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard !self.dead else { return }
+                        self.fakeTLSClient = nil
+                        if !self.tgProxyFirstData {
+                            FrontHealthRegistry.recordFailure(ep.healthKey, transport: tag, networkProfile: self.networkProfile)
+                            self.startNextTGProxy(allowLegacyFallback: allowLegacyFallback)
+                        } else {
+                            self.bridge.close(connId: self.connId)
+                        }
+                    }
+                }
+            )
+
+        case .socks5:
+            var dst = String(format: "%d.%d.%d.%d", (dcIP >> 24) & 255, (dcIP >> 16) & 255, (dcIP >> 8) & 255, dcIP & 255)
+            if let overrideIP = dcOverride[dst], !overrideIP.isEmpty {
+                dst = overrideIP
+            }
+            let tag = fragmentEnabled ? "socks5+frag" : "socks5"
+            let delayMs = fragmentDelayPreset.delayMs(forSOCKS5: true)
+            postEvent("tg_try:c\(connId):\(tag):\(ep.host):\(ep.port)")
+            ProxyClient.connect(
+                endpoint: ep,
+                domain: dst,
+                port: dstPort,
+                fragmentConnect: fragmentEnabled,
+                fragmentDelayMs: delayMs
+            ) { [weak self] stream in
+                guard let self else { return }
+                self.queue.async {
+                    guard !self.dead else { stream?.close(); return }
+                    guard let stream else {
+                        FrontHealthRegistry.recordFailure(ep.healthKey, transport: tag, networkProfile: self.networkProfile)
+                        self.startNextTGProxy(allowLegacyFallback: allowLegacyFallback)
+                        return
+                    }
+                    self.proxyStream = stream
+                    let rtt = self.tgProxyConnectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
+                    FrontHealthRegistry.recordSuccess(ep.healthKey, transport: tag, rttMs: rtt, networkProfile: self.networkProfile)
+                    self.postEvent("tg_up:c\(self.connId):\(tag)")
+                    let buffered = self.tgPending
+                    self.tgPending = Data()
+                    if !buffered.isEmpty {
+                        EventLog.upBytes += UInt64(buffered.count)
+                        stream.send(buffered) { [weak self] err in
+                            if err != nil { self?.queue.async { self?.handleProxyFailure() } }
+                        }
+                    }
+                    self.proxyReceiveLoop(stream)
+                }
+            }
+
+        case .http:
+            startNextTGProxy(allowLegacyFallback: allowLegacyFallback)
         }
     }
 
@@ -440,6 +630,8 @@ class TunnelSession {
         ws?.close()
         ws = nil
         wsConnected = false
+        fakeTLSClient?.close()
+        fakeTLSClient = nil
         proxyStream?.close()
         proxyStream = nil
         directStream?.close()

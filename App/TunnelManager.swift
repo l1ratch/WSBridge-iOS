@@ -260,10 +260,50 @@ final class TunnelManager: ObservableObject {
     @Published private(set) var lastEventTime: Date?
     @Published private(set) var lastAccept: Date?
     @Published var errorMessage: String?
-    /// Домен собственного CF worker'а пользователя (pipe-режим). пустой = kws-каскад.
+    /// Домен собственного CF worker'а пользователя (резерв/устаревшее).
     /// Несколько доменов — через запятую (балансировка round-robin в расширении).
     @Published var workerDomain: String = UserDefaults.standard.string(forKey: "workerDomain") ?? "" {
         didSet { UserDefaults.standard.set(workerDomain, forKey: "workerDomain") }
+    }
+    /// Новый основной пул прокси для Telegram: `tg://proxy?...` (`ee`) и `socks5://...`.
+    @Published var tgProxyURLs: [String] = UserDefaults.standard.stringArray(forKey: "tgProxyURLs") ?? [] {
+        didSet { UserDefaults.standard.set(tgProxyURLs, forKey: "tgProxyURLs") }
+    }
+    /// Результаты пробы `tgProxyURLs` (RTT в мс или `nil`).
+    @Published var tgProxyProbe: [String: Int?] = [:]
+    @Published var tgProxyProbeRunning: Bool = false
+    /// Фрагментация исходящих хендшейков (`ClientHello` / `SOCKS5 CONNECT`).
+    @Published var fragmentEnabled: Bool = (UserDefaults.standard.object(forKey: "fragmentEnabled") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(fragmentEnabled, forKey: "fragmentEnabled") }
+    }
+    /// Режим паузы фрагментации: `"auto"` / `"soft"` / `"article"`.
+    @Published var fragmentDelayMode: String = UserDefaults.standard.string(forKey: "fragmentDelayMode") ?? "auto" {
+        didSet { UserDefaults.standard.set(fragmentDelayMode, forKey: "fragmentDelayMode") }
+    }
+    /// Отдельно включаемые резервные / устаревшие транспорты (по умолчанию выключены).
+    @Published var legacyRelayEnabled: Bool = UserDefaults.standard.bool(forKey: "legacyRelayEnabled") {
+        didSet { UserDefaults.standard.set(legacyRelayEnabled, forKey: "legacyRelayEnabled") }
+    }
+    @Published var legacyWorkerEnabled: Bool = UserDefaults.standard.bool(forKey: "legacyWorkerEnabled") {
+        didSet { UserDefaults.standard.set(legacyWorkerEnabled, forKey: "legacyWorkerEnabled") }
+    }
+    @Published var legacyKwsEnabled: Bool = UserDefaults.standard.bool(forKey: "legacyKwsEnabled") {
+        didSet { UserDefaults.standard.set(legacyKwsEnabled, forKey: "legacyKwsEnabled") }
+    }
+
+    func probeTGProxies() async {
+        guard !tgProxyURLs.isEmpty else { return }
+        tgProxyProbeRunning = true
+        defer { tgProxyProbeRunning = false }
+        var results: [String: Int?] = [:]
+        for raw in tgProxyURLs {
+            if let ep = ProxyEndpoint.parse(raw) {
+                results[raw] = await ProxyTester.probe(ep)
+            } else {
+                results[raw] = nil
+            }
+        }
+        tgProxyProbe = results
     }
 
     /// «DC → IP» маппинг (как в десктопном tg-ws-proxy): строки «номер:IP»
@@ -1527,6 +1567,19 @@ final class TunnelManager: ObservableObject {
         let wd = workerDomain.trimmingCharacters(in: .whitespacesAndNewlines)
         var config: [String: NSObject] = [:]
         if !wd.isEmpty { config["worker"] = wd as NSString }
+        // Новые прокси Telegram (FakeTLS MTProto `ee` и SOCKS5) + фрагментация.
+        let validTGProxies = tgProxyURLs.filter {
+            guard let ep = ProxyEndpoint.parse($0) else { return false }
+            return ep.kind == .mtprotoFakeTLS || ep.kind == .socks5
+        }
+        if !validTGProxies.isEmpty {
+            config["tgProxies"] = validTGProxies as NSArray
+        }
+        config["fragmentEnabled"] = fragmentEnabled as NSNumber
+        config["fragmentDelay"] = fragmentDelayMode as NSString
+        config["legacyRelayEnabled"] = legacyRelayEnabled as NSNumber
+        config["legacyWorkerEnabled"] = legacyWorkerEnabled as NSNumber
+        config["legacyKwsEnabled"] = legacyKwsEnabled as NSNumber
         // WSBridge Relay: домен + ключ. Приоритетнее worker: расширение
         // при заданном relayHost шлёт Telegram-сессии через релей.
         // Ключ передаётся в providerConfiguration (доступен расширению),

@@ -13,6 +13,7 @@ enum InitParser {
 
     struct ParsedInit {
         let dcId: Int
+        let dcIdxRaw: Int16
         let isMedia: Bool
         let isTestDC: Bool
         let protoTag: UInt32
@@ -51,6 +52,6 @@ enum InitParser {
         let isMedia = dcIdxRaw < 0
         let isTestDC = dcId >= 10000
 
-        return ParsedInit(dcId: dcId, isMedia: isMedia, isTestDC: isTestDC, protoTag: protoTag, key: key, iv: iv)
+        return ParsedInit(dcId: dcId, dcIdxRaw: dcIdxRaw, isMedia: isMedia, isTestDC: isTestDC, protoTag: protoTag, key: key, iv: iv)
     }
 }

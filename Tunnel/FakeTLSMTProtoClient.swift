@@ -1,0 +1,573 @@
+import Foundation
+import Network
+import CommonCrypto
+import Security
+
+/// Клиент `FakeTLS MTProto` (`ee`-ссылки) поверх TCP с фрагментацией `ClientHello`.
+///
+/// Как работает:
+/// 1. Открывает TCP-соединение с `TCP_NODELAY = true`.
+/// 2. Генерирует `TLS 1.3 ClientHello` с `SNI = fakeTLSSNI` и HMAC-меткой от 16-байтового ключа.
+/// 3. При включённой фрагментации режет `ClientHello` прямо посреди `SNI` (2 сегмента + пауза).
+/// 4. Принимает `ServerHello` + `ChangeCipherSpec` + `ApplicationData` и проверяет HMAC сервера.
+/// 5. Генерирует новый внутренний `obfuscated2` init с ключом прокси (`SHA256(key + secret16)`),
+///    перешифровывая поток клиента через `AES-256-CTR` (1:1 байт в байт, без разбора границ пакетов).
+/// 6. Оборачивает поток в TLS `ApplicationData`-записи (`0x17 0x03 0x03 <len>`).
+final class FakeTLSMTProtoClient {
+    private static let handshakeTimeout: TimeInterval = 7
+    private static let maxTLSRecordPayload = 16384
+
+    private let endpoint: ProxyEndpoint
+    private let secret16: Data
+    private let sni: String
+    private let fragmentEnabled: Bool
+    private let delayPreset: HandshakeFragmenter.DelayPreset
+    private let queue = DispatchQueue(label: "com.l1ratch.WSBridge.faketls")
+
+    private var conn: NWConnection?
+    private var closed = false
+    private var handshakeDone = false
+    private var pendingPlain = Data()
+    private var tlsRecvBuffer = Data()
+
+    // Двойной AES-256-CTR мост: client <-> proxy
+    private var clientRxCipher: AESCTR?
+    private var clientTxCipher: AESCTR?
+    private var proxyTxCipher: AESCTR?
+    private var proxyRxCipher: AESCTR?
+
+    private var onData: ((Data) -> Void)?
+    private var onClose: (() -> Void)?
+    private var onReady: (() -> Void)?
+
+    init?(
+        endpoint: ProxyEndpoint,
+        clientInit: Data,
+        parsedInit: InitParser.ParsedInit,
+        fragmentEnabled: Bool,
+        delayPreset: HandshakeFragmenter.DelayPreset
+    ) {
+        guard endpoint.kind == .mtprotoFakeTLS,
+              let secret16 = endpoint.mtprotoSecret,
+              secret16.count == 16,
+              let sni = endpoint.fakeTLSSNI, !sni.isEmpty,
+              let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
+            return nil
+        }
+        self.endpoint = endpoint
+        self.secret16 = secret16
+        self.sni = sni
+        self.fragmentEnabled = fragmentEnabled
+        self.delayPreset = delayPreset
+        _ = nwPort
+
+        // Инициализация клиентской стороны AES-CTR (после 64-байтового init).
+        let initBytes = [UInt8](clientInit.prefix(InitParser.handshakeLen))
+        let clientRx = AESCTR(key: parsedInit.key, iv: parsedInit.iv)
+        clientRx?.fastForward(InitParser.handshakeLen)
+        let revClient = Data(initBytes[8..<56].reversed())
+        let clientTx = AESCTR(key: Data(revClient[0..<32]), iv: Data(revClient[32..<48]))
+        guard let cRx = clientRx, let cTx = clientTx else { return nil }
+        self.clientRxCipher = cRx
+        self.clientTxCipher = cTx
+
+        // Сохраняем параметры для генерации proxyInit при старте.
+        self.protoTag = parsedInit.protoTag
+        self.dcIdxRaw = parsedInit.dcIdxRaw
+    }
+
+    private let protoTag: UInt32
+    private let dcIdxRaw: Int16
+
+    func start(
+        onReady: @escaping () -> Void,
+        onData: @escaping (Data) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.onReady = onReady
+        self.onData = onData
+        self.onClose = onClose
+
+        guard let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
+            onClose()
+            return
+        }
+        let params = HandshakeFragmenter.makeTCPParameters(noDelay: true)
+        let conn = NWConnection(host: NWEndpoint.Host(endpoint.host), port: nwPort, using: params)
+        self.conn = conn
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.beginFakeTLSHandshake(conn: conn)
+            case .failed, .cancelled:
+                self.finish()
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+
+        queue.asyncAfter(deadline: .now() + Self.handshakeTimeout) { [weak self] in
+            guard let self, !self.closed, !self.handshakeDone else { return }
+            self.finish()
+        }
+    }
+
+    /// Отправка уже зашифрованных Telegram iOS байтов (после первых 64 байт init).
+    func sendClientBytes(_ encryptedFromClient: Data) {
+        queue.async { [weak self] in
+            guard let self, !self.closed, !encryptedFromClient.isEmpty else { return }
+            guard let plain = self.clientRxCipher?.update(encryptedFromClient) else {
+                self.finish()
+                return
+            }
+            if !self.handshakeDone {
+                self.pendingPlain.append(plain)
+                return
+            }
+            self.sendProxyPlain(plain)
+        }
+    }
+
+    func close() {
+        queue.async { [weak self] in
+            self?.finish()
+        }
+    }
+
+    // MARK: - FakeTLS Handshake
+
+    private func beginFakeTLSHandshake(conn: NWConnection) {
+        guard !closed else { return }
+        let (hello, clientRandom) = Self.buildClientHello(sni: sni, secret16: secret16)
+        let sendDone: (Error?) -> Void = { [weak self] err in
+            guard let self, !self.closed else { return }
+            if err != nil {
+                self.finish()
+                return
+            }
+            self.readServerHandshake(conn: conn, clientRandom: clientRandom, acc: Data())
+        }
+        if fragmentEnabled {
+            let parts = HandshakeFragmenter.splitTLSClientHello(hello)
+            let delay = delayPreset.delayMs(forSOCKS5: false)
+            HandshakeFragmenter.sendFragmented(conn: conn, parts: parts, delayMs: delay, queue: queue, completion: sendDone)
+        } else {
+            conn.send(content: hello, completion: .contentProcessed(sendDone))
+        }
+    }
+
+    private func readServerHandshake(conn: NWConnection, clientRandom: Data, acc: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, err in
+            guard let self, !self.closed else { return }
+            if let err {
+                _ = err
+                self.finish()
+                return
+            }
+            var buf = acc
+            if let data, !data.isEmpty { buf.append(data) }
+
+            // Ждём минимум 3 TLS-записи: ServerHello (0x16), CCS (0x14), AppData (0x17).
+            if let parsed = Self.parseServerHandshake(buf) {
+                guard Self.verifyServerHandshake(
+                    clientRandom: clientRandom,
+                    secret16: self.secret16,
+                    handshakeBytes: parsed.handshakeBytes,
+                    serverRandomRange: parsed.serverRandomRange
+                ) else {
+                    self.finish()
+                    return
+                }
+                guard let proxyInit = self.makeProxyInit() else {
+                    self.finish()
+                    return
+                }
+                self.handshakeDone = true
+                // Остаток после 3 записей мог уже содержать MTProto-данные.
+                if parsed.consumed < buf.count {
+                    self.tlsRecvBuffer.append(buf.subdata(in: parsed.consumed..<buf.count))
+                }
+                let firstRecord = Self.wrapTLSRecord(proxyInit)
+                let buffered = self.pendingPlain
+                self.pendingPlain = Data()
+                var out = firstRecord
+                if !buffered.isEmpty, let enc = self.proxyTxCipher?.update(buffered) {
+                    out.append(Self.wrapTLSRecords(enc))
+                }
+                conn.send(content: out, completion: .contentProcessed { [weak self] sendErr in
+                    guard let self, !self.closed else { return }
+                    if sendErr != nil {
+                        self.finish()
+                        return
+                    }
+                    self.onReady?()
+                    self.drainTLSBuffer()
+                    self.receiveLoop(conn: conn)
+                })
+                return
+            }
+            if isComplete || buf.count > 65536 {
+                self.finish()
+                return
+            }
+            self.readServerHandshake(conn: conn, clientRandom: clientRandom, acc: buf)
+        }
+    }
+
+    private func receiveLoop(conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
+            guard let self, !self.closed else { return }
+            if let data, !data.isEmpty {
+                self.tlsRecvBuffer.append(data)
+                self.drainTLSBuffer()
+            }
+            if err != nil || isComplete || data == nil {
+                self.finish()
+            } else {
+                self.receiveLoop(conn: conn)
+            }
+        }
+    }
+
+    private func drainTLSBuffer() {
+        while tlsRecvBuffer.count >= 5 {
+            let type = tlsRecvBuffer[tlsRecvBuffer.startIndex]
+            let len = (Int(tlsRecvBuffer[tlsRecvBuffer.startIndex + 3]) << 8)
+                | Int(tlsRecvBuffer[tlsRecvBuffer.startIndex + 4])
+            guard tlsRecvBuffer.count >= 5 + len else { break }
+            let start = tlsRecvBuffer.startIndex + 5
+            let payload = tlsRecvBuffer.subdata(in: start..<(start + len))
+            tlsRecvBuffer.removeSubrange(tlsRecvBuffer.startIndex..<(start + 5 + len))
+
+            switch type {
+            case 0x17: // ApplicationData
+                guard !payload.isEmpty else { continue }
+                guard let plain = proxyRxCipher?.update(payload),
+                      let toClient = clientTxCipher?.update(plain) else {
+                    finish()
+                    return
+                }
+                onData?(toClient)
+            case 0x14: // ChangeCipherSpec
+                continue
+            default:
+                finish()
+                return
+            }
+        }
+    }
+
+    private func sendProxyPlain(_ plain: Data) {
+        guard let conn, !closed else { return }
+        guard let enc = proxyTxCipher?.update(plain) else {
+            finish()
+            return
+        }
+        let records = Self.wrapTLSRecords(enc)
+        conn.send(content: records, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                self?.close()
+            }
+        })
+    }
+
+    private func finish() {
+        guard !closed else { return }
+        closed = true
+        conn?.cancel()
+        conn = nil
+        onClose?()
+        onClose = nil
+        onData = nil
+        onReady = nil
+    }
+
+    // MARK: - Inner obfuscated2 init for proxy
+
+    private func makeProxyInit() -> Data? {
+        var initBytes = Self.randomBytes(64)
+        // Избегаем зарезервированных первых байтов MTProto/HTTP.
+        while initBytes[0] == 0xEF
+                || initBytes.starts(with: [0x48, 0x45, 0x41, 0x44]) // HEAD
+                || initBytes.starts(with: [0x50, 0x4F, 0x53, 0x54]) // POST
+                || initBytes.starts(with: [0x47, 0x45, 0x54, 0x20]) // GET
+                || initBytes.starts(with: [0xEE, 0xEE, 0xEE, 0xEE])
+                || initBytes.starts(with: [0xDD, 0xDD, 0xDD, 0xDD])
+                || initBytes[4..<8].elementsEqual([0, 0, 0, 0]) {
+            initBytes = Self.randomBytes(64)
+        }
+        let txPreKey = Data(initBytes[8..<40])
+        let txIV = Data(initBytes[40..<56])
+        let rev = Data(initBytes[8..<56].reversed())
+        let rxPreKey = Data(rev[0..<32])
+        let rxIV = Data(rev[32..<48])
+
+        let txKey = Self.sha256(txPreKey + secret16)
+        let rxKey = Self.sha256(rxPreKey + secret16)
+
+        guard let txCipher = AESCTR(key: txKey, iv: txIV),
+              let rxCipher = AESCTR(key: rxKey, iv: rxIV) else {
+            return nil
+        }
+
+        // Помещаем proto_tag и dc_idx на смещения 56..62 и шифруем.
+        initBytes[56] = UInt8(protoTag & 0xFF)
+        initBytes[57] = UInt8((protoTag >> 8) & 0xFF)
+        initBytes[58] = UInt8((protoTag >> 16) & 0xFF)
+        initBytes[59] = UInt8((protoTag >> 24) & 0xFF)
+        let dcU = UInt16(bitPattern: dcIdxRaw)
+        initBytes[60] = UInt8(dcU & 0xFF)
+        initBytes[61] = UInt8((dcU >> 8) & 0xFF)
+
+        txCipher.fastForward(56)
+        guard let encTail = txCipher.update(Data(initBytes[56..<64])) else { return nil }
+        let tailBytes = [UInt8](encTail)
+        for i in 0..<8 { initBytes[56 + i] = tailBytes[i] }
+
+        // txCipher теперь ровно на позиции 64; rxCipher на позиции 0.
+        self.proxyTxCipher = txCipher
+        self.proxyRxCipher = rxCipher
+        return Data(initBytes)
+    }
+
+    // MARK: - TLS Record / ClientHello builders
+
+    private static func wrapTLSRecords(_ data: Data) -> Data {
+        if data.count <= maxTLSRecordPayload {
+            return wrapTLSRecord(data)
+        }
+        var out = Data()
+        var off = 0
+        while off < data.count {
+            let end = min(off + maxTLSRecordPayload, data.count)
+            out.append(wrapTLSRecord(data.subdata(in: off..<end)))
+            off = end
+        }
+        return out
+    }
+
+    private static func wrapTLSRecord(_ payload: Data) -> Data {
+        var out = Data(capacity: 5 + payload.count)
+        out.append(0x17)
+        out.append(0x03)
+        out.append(0x03)
+        out.append(UInt8((payload.count >> 8) & 0xFF))
+        out.append(UInt8(payload.count & 0xFF))
+        out.append(payload)
+        return out
+    }
+
+    /// Строит `TLS 1.3 ClientHello` с валидным HMAC-SHA256 в поле `random`.
+    static func buildClientHello(sni: String, secret16: Data) -> (record: Data, clientRandom: Data) {
+        let sniBytes = [UInt8](sni.utf8)
+        var exts = Data()
+
+        // 0x0000: server_name (SNI)
+        var sniExt = Data()
+        let entryLen = 1 + 2 + sniBytes.count
+        appendU16(&sniExt, entryLen)
+        sniExt.append(0x00) // host_name
+        appendU16(&sniExt, sniBytes.count)
+        sniExt.append(contentsOf: sniBytes)
+        appendExt(&exts, type: 0x0000, body: sniExt)
+
+        // 0x0017: extended_master_secret
+        appendExt(&exts, type: 0x0017, body: Data())
+
+        // 0xff01: renegotiation_info
+        appendExt(&exts, type: 0xFF01, body: Data([0x00]))
+
+        // 0x000a: supported_groups (x25519, secp256r1, secp384r1)
+        var groups = Data()
+        appendU16(&groups, 6)
+        appendU16(&groups, 0x001D)
+        appendU16(&groups, 0x0017)
+        appendU16(&groups, 0x0018)
+        appendExt(&exts, type: 0x000A, body: groups)
+
+        // 0x000b: ec_point_formats
+        appendExt(&exts, type: 0x000B, body: Data([0x01, 0x00]))
+
+        // 0x0010: ALPN (h2, http/1.1)
+        var alpn = Data()
+        let h2 = [UInt8]("h2".utf8)
+        let http11 = [UInt8]("http/1.1".utf8)
+        appendU16(&alpn, 1 + h2.count + 1 + http11.count)
+        alpn.append(UInt8(h2.count)); alpn.append(contentsOf: h2)
+        alpn.append(UInt8(http11.count)); alpn.append(contentsOf: http11)
+        appendExt(&exts, type: 0x0010, body: alpn)
+
+        // 0x000d: signature_algorithms
+        let sigAlgs: [UInt16] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
+        var sigBody = Data()
+        appendU16(&sigBody, sigAlgs.count * 2)
+        for s in sigAlgs { appendU16(&sigBody, Int(s)) }
+        appendExt(&exts, type: 0x000D, body: sigBody)
+
+        // 0x002b: supported_versions (TLS 1.3, TLS 1.2)
+        appendExt(&exts, type: 0x002B, body: Data([0x04, 0x03, 0x04, 0x03, 0x03]))
+
+        // 0x002d: psk_key_exchange_modes
+        appendExt(&exts, type: 0x002D, body: Data([0x01, 0x01]))
+
+        // 0x0033: key_share (x25519 random 32B)
+        let pubKey = randomBytes(32)
+        var ks = Data()
+        appendU16(&ks, 2 + 2 + 32)
+        appendU16(&ks, 0x001D)
+        appendU16(&ks, 32)
+        ks.append(contentsOf: pubKey)
+        appendExt(&exts, type: 0x0033, body: ks)
+
+        // Handshake body
+        var body = Data()
+        body.append(contentsOf: [0x03, 0x03]) // legacy_version TLS 1.2
+        body.append(Data(repeating: 0, count: 32)) // random placeholder
+        let sessionID = randomBytes(32)
+        body.append(UInt8(sessionID.count))
+        body.append(contentsOf: sessionID)
+
+        let ciphers: [UInt16] = [
+            0x1301, 0x1302, 0x1303,
+            0xC02B, 0xC02F, 0xC02C, 0xC030,
+            0xCCA9, 0xCCA8, 0xC013, 0xC014
+        ]
+        appendU16(&body, ciphers.count * 2)
+        for c in ciphers { appendU16(&body, Int(c)) }
+        body.append(contentsOf: [0x01, 0x00]) // compression: null
+
+        // Добиваем padding до правдоподобных ~517 байт.
+        let currentTotal = 5 + 4 + body.count + 2 + exts.count
+        if currentTotal < 513 {
+            let padLen = 513 - currentTotal - 4
+            if padLen > 0 {
+                appendExt(&exts, type: 0x0015, body: Data(repeating: 0, count: padLen))
+            }
+        }
+        appendU16(&body, exts.count)
+        body.append(exts)
+
+        // Handshake header
+        var hs = Data()
+        hs.append(0x01) // ClientHello
+        hs.append(UInt8((body.count >> 16) & 0xFF))
+        hs.append(UInt8((body.count >> 8) & 0xFF))
+        hs.append(UInt8(body.count & 0xFF))
+        hs.append(body)
+
+        // TLS record header
+        var record = Data()
+        record.append(contentsOf: [0x16, 0x03, 0x01])
+        appendU16(&record, hs.count)
+        record.append(hs)
+
+        // Вычисляем HMAC-SHA256 с нулевым random, затем XOR timestamp в последние 4 байта.
+        var digest = [UInt8](hmacSHA256(key: secret16, data: record))
+        let ts = UInt32(Date().timeIntervalSince1970)
+        digest[28] ^= UInt8(ts & 0xFF)
+        digest[29] ^= UInt8((ts >> 8) & 0xFF)
+        digest[30] ^= UInt8((ts >> 16) & 0xFF)
+        digest[31] ^= UInt8((ts >> 24) & 0xFF)
+
+        record.replaceSubrange(11..<43, with: digest)
+        return (record, Data(digest))
+    }
+
+    private struct ParsedServerHello {
+        let handshakeBytes: Data
+        let serverRandomRange: Range<Int>
+        let consumed: Int
+    }
+
+    private static func parseServerHandshake(_ data: Data) -> ParsedServerHello? {
+        var offset = 0
+        var seenServerHello = false
+        var seenCCS = false
+        var seenAppData = false
+        var serverRandomRange: Range<Int>?
+
+        while offset + 5 <= data.count {
+            let type = data[offset]
+            let len = (Int(data[offset + 3]) << 8) | Int(data[offset + 4])
+            guard offset + 5 + len <= data.count else { return nil }
+            if !seenServerHello {
+                guard type == 0x16, len >= 38 else { return nil }
+                seenServerHello = true
+                serverRandomRange = (offset + 11)..<(offset + 43)
+            } else if !seenCCS {
+                guard type == 0x14 else { return nil }
+                seenCCS = true
+            } else if !seenAppData {
+                guard type == 0x17 else { return nil }
+                seenAppData = true
+                offset += 5 + len
+                break
+            }
+            offset += 5 + len
+        }
+        guard seenServerHello, seenCCS, seenAppData, let range = serverRandomRange else {
+            return nil
+        }
+        return ParsedServerHello(
+            handshakeBytes: data.subdata(in: 0..<offset),
+            serverRandomRange: range,
+            consumed: offset
+        )
+    }
+
+    private static func verifyServerHandshake(
+        clientRandom: Data,
+        secret16: Data,
+        handshakeBytes: Data,
+        serverRandomRange: Range<Int>
+    ) -> Bool {
+        let serverRandom = handshakeBytes.subdata(in: serverRandomRange)
+        var zeroed = handshakeBytes
+        zeroed.replaceSubrange(serverRandomRange, with: Data(repeating: 0, count: 32))
+        let expected = hmacSHA256(key: secret16, data: clientRandom + zeroed)
+        return serverRandom == expected
+    }
+
+    // MARK: - Helpers
+
+    private static func appendU16(_ d: inout Data, _ v: Int) {
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8(v & 0xFF))
+    }
+
+    private static func appendExt(_ d: inout Data, type: Int, body: Data) {
+        appendU16(&d, type)
+        appendU16(&d, body.count)
+        d.append(body)
+    }
+
+    private static func randomBytes(_ count: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
+        _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        return bytes
+    }
+
+    private static func sha256(_ data: Data) -> Data {
+        var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &hash)
+        }
+        return Data(hash)
+    }
+
+    private static func hmacSHA256(key: Data, data: Data) -> Data {
+        var mac = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        key.withUnsafeBytes { kPtr in
+            data.withUnsafeBytes { dPtr in
+                CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA256),
+                       kPtr.baseAddress, key.count,
+                       dPtr.baseAddress, data.count,
+                       &mac)
+            }
+        }
+        return Data(mac)
+    }
+}

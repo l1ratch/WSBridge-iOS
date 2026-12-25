@@ -41,6 +41,9 @@ enum ProxyTester {
                     socks5(conn: conn, endpoint: endpoint, done: finishOnce)
                 case .http:
                     http(conn: conn, endpoint: endpoint, done: finishOnce)
+                case .mtprotoFakeTLS:
+                    // Для FakeTLS MTProto проверяем TCP-доступность порта прокси.
+                    finishOnce(true)
                 }
             case .failed, .cancelled:
                 finishOnce(false)
@@ -57,7 +60,7 @@ enum ProxyTester {
         let hasAuth = endpoint.user != nil
         var greeting = Data([0x05])
         if hasAuth {
-            greeting.append(contentsOf: [2, 0x01, 0x02])
+            greeting.append(contentsOf: [2, 0x00, 0x02])
         } else {
             greeting.append(contentsOf: [1, 0x00])
         }

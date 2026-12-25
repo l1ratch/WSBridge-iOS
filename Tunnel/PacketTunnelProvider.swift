@@ -38,6 +38,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Тумблеры каскада kws: TLS-first (не жечь 80) и отключение CF-фронтов.
     private var tlsFirst = false
     private var frontsDisabled = false
+    /// Новый основной пул прокси для Telegram (FakeTLS MTProto `ee` и SOCKS5).
+    private var tgProxies: [ProxyEndpoint] = []
+    private var fragmentEnabled: Bool = true
+    private var fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto
+    /// Отдельно включаемые устаревшие / резервные транспорты (по умолчанию выключены).
+    private var legacyRelayEnabled: Bool = false
+    private var legacyWorkerEnabled: Bool = false
+    private var legacyKwsEnabled: Bool = false
+    private var networkProfile: String = "unknown"
     /// Уникальные dst IP в packetFlow (диагностика маршрутизации B).
     private var dstSeen: Set<String> = []
     /// ID нуджа «долго включен». Владелец — расширение (см. scheduleLongSessionNudge).
@@ -85,7 +94,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // IP socks5/http-прокси выводим из туннеля: иначе исходящий
         // ProxyClient-коннект уедет в utun и закольцуется.
         var excluded = ipv4.excludedRoutes ?? []
-        for raw in proxyURLs {
+        let tgProxyURLs = (proto?.providerConfiguration?["tgProxies"] as? [String]) ?? []
+        for raw in (proxyURLs + tgProxyURLs) {
             if let ep = ProxyEndpoint.parse(raw), let ip = IPv4Addr.parse(ep.host) {
                 excluded.append(NEIPv4Route(destinationAddress: IPv4Addr.dotted(ip),
                                             subnetMask: "255.255.255.255"))
@@ -167,6 +177,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Тумблеры каскада (аналоги no_secure/cfproxy апстрима).
             self?.tlsFirst = (proto?.providerConfiguration?["tlsFirst"] as? NSNumber)?.boolValue ?? false
             self?.frontsDisabled = (proto?.providerConfiguration?["frontsDisabled"] as? NSNumber)?.boolValue ?? false
+            // Новые прокси Telegram (FakeTLS MTProto `ee` и SOCKS5) + фрагментация.
+            let rawTGProxies = (proto?.providerConfiguration?["tgProxies"] as? [String]) ?? []
+            self?.tgProxies = rawTGProxies.compactMap { ProxyEndpoint.parse($0) }
+                .filter { $0.kind == .mtprotoFakeTLS || $0.kind == .socks5 }
+            if let fragObj = proto?.providerConfiguration?["fragmentEnabled"] as? Bool {
+                self?.fragmentEnabled = fragObj
+            } else {
+                self?.fragmentEnabled = true
+            }
+            let delayRaw = (proto?.providerConfiguration?["fragmentDelay"] as? String) ?? "auto"
+            self?.fragmentDelayPreset = HandshakeFragmenter.DelayPreset(rawValue: delayRaw) ?? .auto
+            // Устаревшие / резервные опции (выключены по умолчанию).
+            self?.legacyRelayEnabled = (proto?.providerConfiguration?["legacyRelayEnabled"] as? Bool) == true
+            self?.legacyWorkerEnabled = (proto?.providerConfiguration?["legacyWorkerEnabled"] as? Bool) == true
+            self?.legacyKwsEnabled = (proto?.providerConfiguration?["legacyKwsEnabled"] as? Bool) == true
+            EventLog.append("cfg:tg_proxies=\(self?.tgProxies.count ?? 0) frag=\(self?.fragmentEnabled == true ? 1 : 0):\(delayRaw) legacy=r\(self?.legacyRelayEnabled == true ? 1 : 0)w\(self?.legacyWorkerEnabled == true ? 1 : 0)k\(self?.legacyKwsEnabled == true ? 1 : 0)")
             EventLog.append("cfg:cascade=tlsFirst=\(self?.tlsFirst == true ? 1 : 0) fronts=\(self?.frontsDisabled == true ? "off" : "on")")
             // Android-порт: эвикция протухших из реестра (мёртвые >7 дней,
             // пропавшие из апстрима) + запись состояния реестра в журнал.
@@ -345,13 +371,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             sessions[connId] = session
             return
         }
-        // WSBridge Relay приоритетнее worker: сессии идут через релей.
-        // init парсится на релее — клиенту достаточно сырого потока.
-        if let rh = relayHost, let rk = relayKey, !rh.isEmpty, !rk.isEmpty {
+        // WSBridge Relay: передаётся как резерв, если явно включён тумблер legacyRelayEnabled.
+        // Если заданы новые tgProxies — сначала идут они с failover на включённый резерв.
+        if tgProxies.isEmpty, legacyRelayEnabled,
+           let rh = relayHost, let rk = relayKey, !rh.isEmpty, !rk.isEmpty {
             let session = TunnelSession(
                 connId: connId, dcIP: dcIP, workerDomain: nil,
                 dcOverride: [:], bridge: lwip, queue: lwipQueue,
-                relayHost: rh, relayKey: rk)
+                relayHost: rh, relayKey: rk,
+                legacyRelayEnabled: true)
             sessions[connId] = session
             return
         }
@@ -367,7 +395,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let session = TunnelSession(
             connId: connId, dcIP: dcIP, workerDomain: domain,
             dcOverride: dcOverride, bridge: lwip, queue: lwipQueue,
-            tlsFirst: tlsFirst, frontsDisabled: frontsDisabled)
+            dstPort: dstPort,
+            relayHost: relayHost,
+            relayKey: relayKey,
+            tlsFirst: tlsFirst,
+            frontsDisabled: frontsDisabled,
+            tgProxies: tgProxies,
+            fragmentEnabled: fragmentEnabled,
+            fragmentDelayPreset: fragmentDelayPreset,
+            legacyRelayEnabled: legacyRelayEnabled,
+            legacyWorkerEnabled: legacyWorkerEnabled,
+            legacyKwsEnabled: legacyKwsEnabled,
+            networkProfile: networkProfile)
         sessions[connId] = session
     }
 
@@ -581,8 +620,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 .joined(separator: "+")
             let sig = "\(path.status):\(ifaces)"
             defer { self.lastPathSig = sig }
+            self.networkProfile = ifaces.isEmpty ? "unknown" : ifaces
             guard let prev = self.lastPathSig, prev != sig else { return }
-            EventLog.append("net_change:\(prev)->\(sig)")
+            WSClient.resetRuntimeBans()
+            FrontHealthRegistry.resetFailCountsOnNetworkChange()
+            EventLog.append("net_change:\(prev)->\(sig):bans_reset")
         }
         m.start(queue: DispatchQueue(label: "com.l1ratch.WSBridge.pathmon"))
         pathMonitor = m

@@ -250,6 +250,17 @@ struct MenuView: View {
                         }
                     }
                     NavigationLink {
+                        TGProxiesView(tunnel: tunnel)
+                    } label: {
+                        HStack {
+                            Label("Прокси Telegram (без VDS)", systemImage: "shield.lefthalf.filled")
+                            Spacer()
+                            Text("\(tunnel.tgProxyURLs.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    NavigationLink {
                         DNSManageView(tunnel: tunnel)
                     } label: {
                         Label("DNS-серверы", systemImage: "network")
@@ -259,6 +270,20 @@ struct MenuView: View {
                     } label: {
                         Label("Прокси по доменам", systemImage: "server.rack")
                     }
+                }
+                Section("Резерв / Устаревшее") {
+                    Toggle(isOn: $tunnel.legacyRelayEnabled) {
+                        Label("Реле (VDS)", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .disabled(tunnel.status == .connected)
+                    Toggle(isOn: $tunnel.legacyWorkerEnabled) {
+                        Label("CF Worker (pipe)", systemImage: "cloud")
+                    }
+                    .disabled(tunnel.status == .connected)
+                    Toggle(isOn: $tunnel.legacyKwsEnabled) {
+                        Label("kws-фронты (старый каскад)", systemImage: "network.badge.shield.half.filled")
+                    }
+                    .disabled(tunnel.status == .connected)
                     NavigationLink {
                         WorkerView(tunnel: tunnel)
                     } label: {

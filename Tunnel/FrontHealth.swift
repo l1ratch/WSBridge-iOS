@@ -21,6 +21,9 @@ struct FrontHealth: Codable {
     var failCount: Int = 0
     var lastFail: Date?
     var lastSuccess: Date?
+    var transport: String?
+    var rttMs: Int?
+    var networkProfile: String?
 }
 
 enum FrontHealthRegistry {
@@ -57,26 +60,45 @@ enum FrontHealthRegistry {
         flushLocked(immediate: immediate)
     }
 
-    static func recordSuccess(_ host: String) {
+    static func recordSuccess(_ host: String, transport: String? = nil, rttMs: Int? = nil, networkProfile: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         var reg = loadLocked()
         var e = reg[host] ?? FrontHealth()
         e.failCount = 0
         e.lastSuccess = Date()
+        if let transport { e.transport = transport }
+        if let rttMs { e.rttMs = rttMs }
+        if let networkProfile { e.networkProfile = networkProfile }
         reg[host] = e
         cache = reg
         flushLocked(immediate: false)
     }
 
-    static func recordFailure(_ host: String) {
+    static func recordFailure(_ host: String, transport: String? = nil, networkProfile: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         var reg = loadLocked()
         var e = reg[host] ?? FrontHealth()
         e.failCount += 1
         e.lastFail = Date()
+        if let transport { e.transport = transport }
+        if let networkProfile { e.networkProfile = networkProfile }
         reg[host] = e
         cache = reg
         flushLocked(immediate: true) // фейл — самое ценное, сразу на диск
+    }
+
+    /// Сбрасывает временные счётчики фейлов при смене сети (Wi-Fi ↔ Cellular),
+    /// чтобы прокси, недоступные на одной сети, сразу снова пробовались на другой.
+    static func resetFailCountsOnNetworkChange() {
+        lock.lock(); defer { lock.unlock() }
+        var reg = loadLocked()
+        guard !reg.isEmpty else { return }
+        for (k, var v) in reg {
+            v.failCount = 0
+            reg[k] = v
+        }
+        cache = reg
+        flushLocked(immediate: true)
     }
 
     /// Каскадный вид: вход <3 фейлов подряд ИЛИ успех за 24ч.

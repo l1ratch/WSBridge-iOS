@@ -15,10 +15,13 @@ enum ProxyClient {
     /// user/pass), CONNECT по ИМЕНИ домена (ATYP=0x03 — резолв на
     /// стороне прокси). HTTP: CONNECT host:port.
     static func connect(endpoint: ProxyEndpoint, domain: String, port: UInt16,
+                        fragmentConnect: Bool = false,
+                        fragmentDelayMs: Int = 50,
                         ready: @escaping (ProxyStream?) -> Void) {
+        let params = HandshakeFragmenter.makeTCPParameters(noDelay: true)
         let conn = NWConnection(host: NWEndpoint.Host(endpoint.host),
                                 port: NWEndpoint.Port(rawValue: endpoint.port)!,
-                                using: .tcp)
+                                using: params)
         var finished = false
         let lock = NSLock()
         func finishOnce(_ stream: ProxyStream?) {
@@ -34,10 +37,15 @@ enum ProxyClient {
                 switch endpoint.kind {
                 case .socks5:
                     socks5Handshake(conn: conn, endpoint: endpoint,
-                                    domain: domain, port: port, done: finishOnce)
+                                    domain: domain, port: port,
+                                    fragmentConnect: fragmentConnect,
+                                    fragmentDelayMs: fragmentDelayMs,
+                                    done: finishOnce)
                 case .http:
                     httpConnect(conn: conn, endpoint: endpoint,
                                 domain: domain, port: port, done: finishOnce)
+                case .mtprotoFakeTLS:
+                    finishOnce(nil)
                 }
             case .failed, .cancelled:
                 finishOnce(nil)
@@ -69,12 +77,14 @@ enum ProxyClient {
     /// Двухфазный хендшейк: метод-согласование → CONNECT.
     private static func socks5Handshake(conn: NWConnection, endpoint: ProxyEndpoint,
                                          domain: String, port: UInt16,
+                                         fragmentConnect: Bool,
+                                         fragmentDelayMs: Int,
                                          done: @escaping (ProxyStream?) -> Void) {
         let hasAuth = endpoint.user != nil
         // 1. VER METHODS NMETHODS METHODS
         var greeting = Data([0x05])
         if hasAuth {
-            greeting.append(contentsOf: [2, 0x01, 0x02])  // 2 метода: no-auth, user/pass
+            greeting.append(contentsOf: [2, 0x00, 0x02])  // 2 метода: no-auth, user/pass
         } else {
             greeting.append(contentsOf: [1, 0x00])        // только no-auth
         }
@@ -87,7 +97,10 @@ enum ProxyClient {
                 if data[1] == 0x00 {
                     // no-auth выбран — сразу CONNECT.
                     socks5Connect(conn: conn, endpoint: endpoint,
-                                  domain: domain, port: port, done: done)
+                                  domain: domain, port: port,
+                                  fragmentConnect: fragmentConnect,
+                                  fragmentDelayMs: fragmentDelayMs,
+                                  done: done)
                 } else if data[1] == 0x02, let user = endpoint.user {
                     // user/pass: VER ULEN USER PLEN PASS
                     var auth = Data([0x01, UInt8(user.utf8.count)])
@@ -101,7 +114,10 @@ enum ProxyClient {
                             guard err3 == nil, let resp, resp.count == 2,
                                   resp[1] == 0x00 else { done(nil); return }
                             socks5Connect(conn: conn, endpoint: endpoint,
-                                          domain: domain, port: port, done: done)
+                                          domain: domain, port: port,
+                                          fragmentConnect: fragmentConnect,
+                                          fragmentDelayMs: fragmentDelayMs,
+                                          done: done)
                         }
                     })
                 } else {
@@ -111,15 +127,30 @@ enum ProxyClient {
         })
     }
 
-    /// CONNECT по имени (ATYP 0x03): VER CMD RSV ATYP LEN NAME PORT.
+    /// CONNECT по IPv4 (ATYP 0x01) или по имени (ATYP 0x03).
+    /// При `fragmentConnect == true` режет пакет на `[:4]` + пауза + `[4:]` (подход Habr 1124888).
     private static func socks5Connect(conn: NWConnection, endpoint: ProxyEndpoint,
                                       domain: String, port: UInt16,
+                                      fragmentConnect: Bool,
+                                      fragmentDelayMs: Int,
                                       done: @escaping (ProxyStream?) -> Void) {
-        let name = Data(domain.utf8)
-        var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(name.count)])
-        req.append(name)
+        var req = Data([0x05, 0x01, 0x00])
+        if let ip4 = IPv4Addr.parse(domain) {
+            req.append(0x01) // ATYP IPv4
+            req.append(contentsOf: [
+                UInt8((ip4 >> 24) & 0xFF),
+                UInt8((ip4 >> 16) & 0xFF),
+                UInt8((ip4 >> 8) & 0xFF),
+                UInt8(ip4 & 0xFF),
+            ])
+        } else {
+            let name = Data(domain.utf8)
+            req.append(0x03) // ATYP domain
+            req.append(UInt8(name.count))
+            req.append(name)
+        }
         req.append(contentsOf: [UInt8((port >> 8) & 0xFF), UInt8(port & 0xFF)])
-        conn.send(content: req, completion: .contentProcessed { err in
+        let afterSend: (Error?) -> Void = { err in
             guard err == nil else { done(nil); return }
             // Ответ: VER REP RSV ATYP + (адрес переменной длины) + PORT.
             // Читаем минимум 4 байта, затем добираем по ATYP.
@@ -143,7 +174,13 @@ enum ProxyClient {
                 }
                 readTail(conn: conn, len: restLen, done: done)
             }
-        })
+        }
+        if fragmentConnect {
+            let parts = HandshakeFragmenter.splitSOCKS5Connect(req)
+            HandshakeFragmenter.sendFragmented(conn: conn, parts: parts, delayMs: fragmentDelayMs, completion: afterSend)
+        } else {
+            conn.send(content: req, completion: .contentProcessed(afterSend))
+        }
     }
 
     private static func readTail(conn: NWConnection, len: Int,

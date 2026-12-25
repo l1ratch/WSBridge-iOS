@@ -14,6 +14,14 @@ enum TLSSNI {
     /// Первые байты TCP-потока от клиента. Возвращает домен в lowercase.
     /// nil = это не ClientHello, он обрезан, или SNI отсутствует.
     static func extract(from data: Data) -> String? {
+        guard let range = sniRange(in: data) else { return nil }
+        return String(data: data.subdata(in: range), encoding: .utf8)?.lowercased()
+    }
+
+    /// Возвращает диапазон байтов самого имени хоста SNI (extension `0x0000`)
+    /// в `TLS ClientHello`, относительно `0..<data.count`.
+    /// Используется и для извлечения домена, и для нарезки `ClientHello` посреди SNI.
+    static func sniRange(in data: Data) -> Range<Int>? {
         let bytes = [UInt8](data)
         guard bytes.count > 43,
               bytes[0] == 0x16,          // TLS Handshake
@@ -55,8 +63,7 @@ enum TLSSNI {
                 let nameType = bytes[offset + 2]
                 let nameLen = (Int(bytes[offset + 3]) << 8) | Int(bytes[offset + 4])
                 if nameType == 0x00, offset + 5 + nameLen <= extensionsEnd, nameLen > 0 {
-                    let domainBytes = bytes[(offset + 5)..<(offset + 5 + nameLen)]
-                    return String(bytes: domainBytes, encoding: .utf8)?.lowercased()
+                    return (offset + 5)..<(offset + 5 + nameLen)
                 }
             }
             offset += extLen
