@@ -101,8 +101,10 @@ final class FakeTLSMTProtoClient {
             switch state {
             case .ready:
                 self.beginFakeTLSHandshake(conn: conn)
-            case .failed, .cancelled:
-                self.finish()
+            case .failed(let err):
+                self.finish("tcp_failed:\(err)")
+            case .cancelled:
+                self.finish("tcp_cancelled")
             default:
                 break
             }
@@ -111,7 +113,7 @@ final class FakeTLSMTProtoClient {
 
         queue.asyncAfter(deadline: .now() + Self.handshakeTimeout) { [weak self] in
             guard let self, !self.closed, !self.handshakeDone else { return }
-            self.finish()
+            self.finish("hs_timeout")
         }
     }
 
@@ -144,8 +146,8 @@ final class FakeTLSMTProtoClient {
         let (hello, clientRandom) = Self.buildClientHello(sni: sni, secret16: secret16)
         let sendDone: (Error?) -> Void = { [weak self] err in
             guard let self, !self.closed else { return }
-            if err != nil {
-                self.finish()
+            if let err {
+                self.finish("hs_send_err:\(err)")
                 return
             }
             self.readServerHandshake(conn: conn, clientRandom: clientRandom, acc: Data())
@@ -163,8 +165,7 @@ final class FakeTLSMTProtoClient {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, err in
             guard let self, !self.closed else { return }
             if let err {
-                _ = err
-                self.finish()
+                self.finish("hs_rx_err:\(err)")
                 return
             }
             var buf = acc
@@ -178,11 +179,11 @@ final class FakeTLSMTProtoClient {
                     handshakeBytes: parsed.handshakeBytes,
                     serverRandomRange: parsed.serverRandomRange
                 ) else {
-                    self.finish()
+                    self.finish("hs_hmac_fail")
                     return
                 }
                 guard let proxyInit = self.makeProxyInit() else {
-                    self.finish()
+                    self.finish("init_fail")
                     return
                 }
                 self.handshakeDone = true
@@ -199,8 +200,8 @@ final class FakeTLSMTProtoClient {
                 }
                 conn.send(content: out, completion: .contentProcessed { [weak self] sendErr in
                     guard let self, !self.closed else { return }
-                    if sendErr != nil {
-                        self.finish()
+                    if let sendErr {
+                        self.finish("init_send_err:\(sendErr)")
                         return
                     }
                     self.onReady?()
@@ -210,7 +211,7 @@ final class FakeTLSMTProtoClient {
                 return
             }
             if isComplete || buf.count > 65536 {
-                self.finish()
+                self.finish("hs_eof:len=\(buf.count)")
                 return
             }
             self.readServerHandshake(conn: conn, clientRandom: clientRandom, acc: buf)
@@ -224,8 +225,10 @@ final class FakeTLSMTProtoClient {
                 self.tlsRecvBuffer.append(data)
                 self.drainTLSBuffer()
             }
-            if err != nil || isComplete || data == nil {
-                self.finish()
+            if let err {
+                self.finish("rx_err:\(err)")
+            } else if isComplete || data == nil {
+                self.finish("rx_eof")
             } else {
                 self.receiveLoop(conn: conn)
             }
@@ -240,21 +243,21 @@ final class FakeTLSMTProtoClient {
             guard tlsRecvBuffer.count >= 5 + len else { break }
             let start = tlsRecvBuffer.startIndex + 5
             let payload = tlsRecvBuffer.subdata(in: start..<(start + len))
-            tlsRecvBuffer.removeSubrange(tlsRecvBuffer.startIndex..<(start + 5 + len))
+            tlsRecvBuffer.removeSubrange(tlsRecvBuffer.startIndex..<(start + len))
 
             switch type {
             case 0x17: // ApplicationData
                 guard !payload.isEmpty else { continue }
                 guard let plain = proxyRxCipher?.update(payload),
                       let toClient = clientTxCipher?.update(plain) else {
-                    finish()
+                    finish("rx_decrypt_fail")
                     return
                 }
                 onData?(toClient)
             case 0x14: // ChangeCipherSpec
                 continue
             default:
-                finish()
+                finish("rx_tls_type:\(type):len=\(len)")
                 return
             }
         }
@@ -263,20 +266,21 @@ final class FakeTLSMTProtoClient {
     private func sendProxyPlain(_ plain: Data) {
         guard let conn, !closed else { return }
         guard let enc = proxyTxCipher?.update(plain) else {
-            finish()
+            finish("tx_encrypt_fail")
             return
         }
         let records = Self.wrapTLSRecords(enc)
         conn.send(content: records, completion: .contentProcessed { [weak self] err in
-            if err != nil {
-                self?.close()
+            if let err {
+                self?.finish("tx_send_err:\(err)")
             }
         })
     }
 
-    private func finish() {
+    private func finish(_ reason: String = "close") {
         guard !closed else { return }
         closed = true
+        EventLog.append("ft:\(reason)")
         conn?.cancel()
         conn = nil
         onClose?()
