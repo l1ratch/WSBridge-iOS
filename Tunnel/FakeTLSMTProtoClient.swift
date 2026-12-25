@@ -191,10 +191,12 @@ final class FakeTLSMTProtoClient {
                 if parsed.consumed < buf.count {
                     self.tlsRecvBuffer.append(buf.subdata(in: parsed.consumed..<buf.count))
                 }
-                let firstRecord = Self.wrapTLSRecord(proxyInit)
+                // Стандартный FakeTLS (ee): клиент обязан отправить ChangeCipherSpec
+                // перед первым ApplicationData-кадром (mtg/telemt/mtprotoproxy).
+                var out = Data([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+                out.append(Self.wrapTLSRecord(proxyInit))
                 let buffered = self.pendingPlain
                 self.pendingPlain = Data()
-                var out = firstRecord
                 if !buffered.isEmpty, let enc = self.proxyTxCipher?.update(buffered) {
                     out.append(Self.wrapTLSRecords(enc))
                 }
