@@ -91,9 +91,8 @@ struct ContentView: View {
                         boltFill = (tunnel.status == .connected)
                     }
 
-                    // DNS-строка: крупнее, ближе к молнии.
-                    // При включённом туннеле выборщик не открывается:
-                    // смена DNS требует пересоздания конфига — сначала стоп.
+                    // Компактная плашка активного режима Telegram (заменила выбор DNS,
+                    // который в режиме FakeTLS/SOCKS5 без VDS больше не нужен на главной).
                     Button {
                         if tunnel.status == .connected
                             || tunnel.status == .connecting
@@ -104,12 +103,11 @@ struct ContentView: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "network")
-                            Text(dnsLabel)
+                            Image(systemName: activeModeIcon)
+                            Text(activeModeLabel)
                                 .font(.body)
                             Circle()
-                                .fill(tunnel.activeDNSServers.isEmpty
-                                      ? Color(.systemGray3) : Color(hex: 0x17A05E))
+                                .fill(activeModeReady ? Color(hex: 0x17A05E) : Color(.systemGray3))
                                 .frame(width: 8, height: 8)
                         }
                         .padding(.horizontal, 12)
@@ -160,7 +158,7 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showDNS) {
                 NavigationStack {
-                    DNSView(tunnel: tunnel)
+                    TGProxiesView(tunnel: tunnel)
                 }
             }
             .task { await tunnel.reload() }
@@ -179,7 +177,7 @@ struct ContentView: View {
             .alert("Туннель включен", isPresented: $showDNSBlockedAlert) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("Для смены DNS выключите туннель.")
+                Text("Для изменения прокси выключите туннель.")
             }
         }
     }
@@ -194,11 +192,34 @@ struct ContentView: View {
         }
     }
 
-    /// Подпись DNS-бара: название выбранного DNS-пресета.
-    private var dnsLabel: String { tunnel.selectedDNS.name }
+    private var activeModeReady: Bool {
+        !tunnel.tgProxyURLs.isEmpty || tunnel.legacyRelayEnabled || tunnel.legacyWorkerEnabled || tunnel.legacyKwsEnabled
+    }
+
+    private var activeModeIcon: String {
+        if !tunnel.tgProxyURLs.isEmpty {
+            return tunnel.fragmentEnabled ? "shield.lefthalf.filled" : "paperplane.fill"
+        }
+        if tunnel.legacyRelayEnabled { return "point.3.connected.trianglepath.dotted" }
+        if tunnel.legacyWorkerEnabled { return "cloud" }
+        if tunnel.legacyKwsEnabled { return "network" }
+        return "plus.circle"
+    }
+
+    private var activeModeLabel: String {
+        let count = tunnel.tgProxyURLs.count
+        if count > 0 {
+            let frag = tunnel.fragmentEnabled ? "+frag" : ""
+            return count == 1 ? "Telegram прокси\(frag)" : "Telegram · \(count) прокси\(frag)"
+        }
+        if tunnel.legacyRelayEnabled { return "Резерв: реле VDS" }
+        if tunnel.legacyWorkerEnabled { return "Резерв: CF Worker" }
+        if tunnel.legacyKwsEnabled { return "Резерв: kws-фронты" }
+        return "Добавить прокси"
+    }
 }
 
-/// Меню: штатный Form. На iOS 26 система сама рисует Liquid Glass.
+/// Меню: компактный корень, редкие и устаревшие настройки убраны в подменю.
 struct MenuView: View {
     @ObservedObject var tunnel: TunnelManager
     @Environment(\.dismiss) private var dismiss
@@ -207,31 +228,31 @@ struct MenuView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Диагностика") {
+                Section("Основное") {
                     NavigationLink {
-                        JournalView(tunnel: tunnel)
+                        TGProxiesView(tunnel: tunnel)
                     } label: {
-                        Label("Журнал туннеля", systemImage: "doc.text")
-                    }
-                    NavigationLink {
-                        AllJournalView(tunnel: tunnel)
-                    } label: {
-                        Label("Все логи журнала", systemImage: "doc.text.fill")
+                        HStack {
+                            Label("Прокси Telegram", systemImage: "shield.lefthalf.filled")
+                            Spacer()
+                            Text(tunnel.tgProxyURLs.isEmpty ? "не задано" : "\(tunnel.tgProxyURLs.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     NavigationLink {
                         StatsView(tunnel: tunnel)
                     } label: {
                         Label("Статистика", systemImage: "chart.bar")
                     }
-                }
-                Section("Настройки") {
+                    NavigationLink {
+                        JournalView(tunnel: tunnel)
+                    } label: {
+                        Label("Журнал туннеля", systemImage: "doc.text")
+                    }
                     Toggle(isOn: $tunnel.liveActivityEnabled) {
                         HStack(spacing: 6) {
                             Label("Live Activity", systemImage: "bolt.badge.clock")
-                            // Инфо-бейдж как в системных настройках: описание
-                            // живёт в поповере, а не простынёй под тумблером.
-                            // Поповер якорим К САМОМУ значку — иначе стрелка
-                            // бьёт из середины строки (баг 105).
                             Image(systemName: "info.circle")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Color.accentColor.opacity(0.8))
@@ -239,9 +260,6 @@ struct MenuView: View {
                                 .popover(isPresented: $showLiveInfo) {
                                     Text("Молния и таймер аптайма в Dynamic Island и на экране блокировки. Таймер рисует система, на батарею не влияет.")
                                         .font(.callout)
-                                        // Без fixedSize поповер обрезал текст
-                                        // на полуслове и оставлял пустой
-                                        // отступ сверху (баг 105).
                                         .fixedSize(horizontal: false, vertical: true)
                                         .padding(14)
                                         .frame(width: 240)
@@ -249,78 +267,34 @@ struct MenuView: View {
                                 }
                         }
                     }
+                }
+                Section {
                     NavigationLink {
-                        TGProxiesView(tunnel: tunnel)
+                        AdvancedSettingsView(tunnel: tunnel)
+                    } label: {
+                        Label("Дополнительно", systemImage: "slider.horizontal.3")
+                    }
+                    NavigationLink {
+                        LegacySettingsView(tunnel: tunnel)
                     } label: {
                         HStack {
-                            Label("Прокси Telegram (без VDS)", systemImage: "shield.lefthalf.filled")
+                            Label("Резерв / Устаревшее", systemImage: "archivebox")
                             Spacer()
-                            Text("\(tunnel.tgProxyURLs.count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    NavigationLink {
-                        DNSManageView(tunnel: tunnel)
-                    } label: {
-                        Label("DNS-серверы", systemImage: "network")
-                    }
-                    NavigationLink {
-                        LocalDNSView(tunnel: tunnel)
-                    } label: {
-                        Label("Прокси по доменам", systemImage: "server.rack")
-                    }
-                }
-                Section("Резерв / Устаревшее") {
-                    Toggle(isOn: $tunnel.legacyRelayEnabled) {
-                        Label("Реле (VDS)", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    .disabled(tunnel.status == .connected)
-                    Toggle(isOn: $tunnel.legacyWorkerEnabled) {
-                        Label("CF Worker (pipe)", systemImage: "cloud")
-                    }
-                    .disabled(tunnel.status == .connected)
-                    Toggle(isOn: $tunnel.legacyKwsEnabled) {
-                        Label("kws-фронты (старый каскад)", systemImage: "network.badge.shield.half.filled")
-                    }
-                    .disabled(tunnel.status == .connected)
-                    NavigationLink {
-                        WorkerView(tunnel: tunnel)
-                    } label: {
-                        Label("Релей и воркер", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                    // Кнопка на всю область строки; состояние и ответ
-                    // обновления — отдельными строками ПОД ней (вместо
-                    // описания и вместо крошки внутри кнопки).
-                    Button {
-                        Task { await tunnel.updateFronts() }
-                    } label: {
-                        Label("Обновить список фронтов", systemImage: "arrow.triangle.2.circlepath")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if tunnel.frontsUpdateMessage != nil || tunnel.frontsUpdatedAt != nil {
-                        VStack(alignment: .leading, spacing: 2) {
-                            if let msg = tunnel.frontsUpdateMessage {
-                                Text(msg)
+                            if tunnel.legacyRelayEnabled || tunnel.legacyWorkerEnabled || tunnel.legacyKwsEnabled {
+                                Text("вкл")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let updated = tunnel.frontsUpdatedAt {
-                                Text("Список обновлён: \(updated.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.orange)
                             }
                         }
                     }
                 }
-                Section("Информация") {
+                Section {
                     NavigationLink {
                         AboutView()
                     } label: {
                         Label("О программе", systemImage: "info.circle")
                     }
                 }
-
             }
             .navigationTitle("Меню")
             .toolbar {
@@ -329,6 +303,106 @@ struct MenuView: View {
                 }
             }
         }
+    }
+}
+
+/// Подменю редких настроек: DNS, маршрутизация доменов и архив логов.
+struct AdvancedSettingsView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    var body: some View {
+        Form {
+            Section("Сеть и маршрутизация") {
+                NavigationLink {
+                    DNSView(tunnel: tunnel)
+                } label: {
+                    HStack {
+                        Label("Активный DNS", systemImage: "network")
+                        Spacer()
+                        Text(tunnel.selectedDNS.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                NavigationLink {
+                    DNSManageView(tunnel: tunnel)
+                } label: {
+                    Label("DNS-серверы", systemImage: "list.bullet.rectangle")
+                }
+                NavigationLink {
+                    LocalDNSView(tunnel: tunnel)
+                } label: {
+                    Label("Прокси по доменам", systemImage: "server.rack")
+                }
+            }
+            Section("Диагностика") {
+                NavigationLink {
+                    AllJournalView(tunnel: tunnel)
+                } label: {
+                    Label("Все логи журнала", systemImage: "doc.text.fill")
+                }
+            }
+        }
+        .navigationTitle("Дополнительно")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Подменю резервных/устаревших транспортов (выключены по умолчанию).
+struct LegacySettingsView: View {
+    @ObservedObject var tunnel: TunnelManager
+
+    var body: some View {
+        Form {
+            Section("Транспорты") {
+                Toggle(isOn: $tunnel.legacyRelayEnabled) {
+                    Label("Реле (VDS)", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .disabled(tunnel.status == .connected)
+                Toggle(isOn: $tunnel.legacyWorkerEnabled) {
+                    Label("CF Worker (pipe)", systemImage: "cloud")
+                }
+                .disabled(tunnel.status == .connected)
+                Toggle(isOn: $tunnel.legacyKwsEnabled) {
+                    Label("kws-фронты (старый каскад)", systemImage: "network.badge.shield.half.filled")
+                }
+                .disabled(tunnel.status == .connected)
+            }
+            Section("Параметры") {
+                NavigationLink {
+                    WorkerView(tunnel: tunnel)
+                } label: {
+                    Label("Релей и воркер", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                Button {
+                    Task { await tunnel.updateFronts() }
+                } label: {
+                    Label("Обновить список фронтов", systemImage: "arrow.triangle.2.circlepath")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if tunnel.frontsUpdateMessage != nil || tunnel.frontsUpdatedAt != nil {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let msg = tunnel.frontsUpdateMessage {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let updated = tunnel.frontsUpdatedAt {
+                            Text("Список обновлён: \(updated.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section {
+                Text("Эти механизмы оставлены только как резерв и выключены по умолчанию. Используются, если основной пул прокси Telegram пуст или полностью недоступен.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Резерв / Устаревшее")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -648,9 +722,10 @@ struct StatsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 16) {
                 rangePicker
                 summaryCards
+                directionRatioCard
                 trafficChart
                 uptimeChart
                 livePulse
@@ -684,35 +759,72 @@ struct StatsView: View {
         .padding(.horizontal)
     }
 
-    // MARK: - Сводка
+    // MARK: - Сводка (честно считается по выбранному периоду)
 
-    private var totalUp: UInt64 { tunnel.usageHistory.values.reduce(0) { $0 + $1.upBytes } }
-    private var totalDown: UInt64 { tunnel.usageHistory.values.reduce(0) { $0 + $1.downBytes } }
-    private var totalSeconds: TimeInterval { tunnel.usageHistory.values.reduce(0) { $0 + $1.seconds } }
-    private var totalSessions: Int { tunnel.usageHistory.values.reduce(0) { $0 + $1.sessions } }
+    private var totalUp: UInt64 { days.reduce(0) { $0 + $1.usage.upBytes } }
+    private var totalDown: UInt64 { days.reduce(0) { $0 + $1.usage.downBytes } }
+    private var totalTraffic: UInt64 { totalUp + totalDown }
+    private var totalSeconds: TimeInterval { days.reduce(0) { $0 + $1.usage.seconds } }
+    private var totalSessions: Int { days.reduce(0) { $0 + $1.usage.sessions } }
+    private var activeDayCount: Int {
+        max(days.filter { $0.usage.upBytes + $0.usage.downBytes > 0 || $0.usage.seconds > 0 }.count, 1)
+    }
+    private var avgDailyTraffic: UInt64 { totalTraffic / UInt64(activeDayCount) }
+    private var avgDailySeconds: TimeInterval { totalSeconds / Double(activeDayCount) }
 
     private var summaryCards: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 statCard(
-                    title: "Всего",
-                    value: Self.bytes(totalUp + totalDown),
-                    subtitle: "↑\(Self.bytes(totalUp)) ↓\(Self.bytes(totalDown))",
+                    title: "Трафик",
+                    value: Self.bytes(totalTraffic),
+                    subtitle: "≈ \(Self.bytes(avgDailyTraffic))/день",
                     icon: "arrow.up.arrow.down", tint: 0x17A05E)
                 statCard(
-                    title: "Наработано",
+                    title: "Время работы",
                     value: Self.duration(totalSeconds),
-                    subtitle: totalSessions > 0 ? "\(totalSessions) включений" : "—",
-                    icon: "clock", tint: 0x1E3A6E)
+                    subtitle: totalSessions > 0 ? "\(totalSessions) вкл. · ≈ \(Self.duration(avgDailySeconds))/д" : "—",
+                    icon: "clock", tint: 0x4A7BD0)
             }
             if tunnel.status == .connected {
-                Text("Текущая сессия идёт — данные обновятся при выключении туннеля.")
+                Text("Текущая сессия активна — итог обновляется по снимкам и при выключении.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
             }
         }
+        .padding(.horizontal)
+    }
+
+    private var directionRatioCard: some View {
+        let downShare: Double = totalTraffic > 0 ? Double(totalDown) / Double(totalTraffic) : 0.5
+        let downPct = Int((downShare * 100).rounded())
+        let upPct = totalTraffic > 0 ? (100 - downPct) : 0
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Баланс ↑ / ↓")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("↓ \(Self.bytes(totalDown)) (\(totalTraffic > 0 ? "\(downPct)%" : "—"))  ·  ↑ \(Self.bytes(totalUp)) (\(totalTraffic > 0 ? "\(upPct)%" : "—"))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(hex: 0x17A05E).gradient)
+                        .frame(width: max(0, geo.size.width * downShare))
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(hex: 0x4A7BD0).gradient)
+                }
+            }
+            .frame(height: 8)
+            .clipShape(Capsule())
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
         .padding(.horizontal)
     }
 
@@ -742,61 +854,124 @@ struct StatsView: View {
 
     // MARK: - Графики
 
+    private var labelStride: Int {
+        if days.count <= 8 { return 1 }
+        if days.count <= 31 { return 5 }
+        return 14
+    }
+
+    private var visibleLabels: Set<String> {
+        var out = Set<String>()
+        for (idx, item) in days.enumerated() where idx % labelStride == 0 || idx == days.count - 1 {
+            out.insert(Self.shortDay(item.day))
+        }
+        return out
+    }
+
     private var trafficChart: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Трафик")
-                .font(.headline)
-                .padding(.horizontal)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Трафик по дням")
+                    .font(.headline)
+                Spacer()
+                if totalTraffic > 0 {
+                    Text(Self.bytes(totalTraffic))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
             if days.allSatisfy({ $0.usage.upBytes + $0.usage.downBytes == 0 }) {
                 emptyHint("Пока пусто — данные появятся после работы туннеля.")
             } else {
+                let labels = visibleLabels
                 Chart(days, id: \.day) { item in
+                    let xLabel = Self.shortDay(item.day)
                     BarMark(
-                        x: .value("День", Self.shortDay(item.day)),
-                        y: .value("Байт", Double(item.usage.downBytes) / 1_048_576.0)
+                        x: .value("День", xLabel),
+                        y: .value("МБ", Double(item.usage.downBytes) / 1_048_576.0)
                     )
                     .foregroundStyle(by: .value("Направление", "Входящий"))
-                    .position(by: .value("Направление", "Входящий"))
+                    .cornerRadius(4)
                     BarMark(
-                        x: .value("День", Self.shortDay(item.day)),
-                        y: .value("Байт", Double(item.usage.upBytes) / 1_048_576.0)
+                        x: .value("День", xLabel),
+                        y: .value("МБ", Double(item.usage.upBytes) / 1_048_576.0)
                     )
                     .foregroundStyle(by: .value("Направление", "Исходящий"))
-                    .position(by: .value("Направление", "Исходящий"))
+                    .cornerRadius(4)
                 }
                 .chartForegroundStyleScale([
                     "Входящий": Color(hex: 0x17A05E),
                     "Исходящий": Color(hex: 0x4A7BD0),
                 ])
+                .chartXAxis {
+                    AxisMarks { value in
+                        if let s = value.as(String.self), labels.contains(s) {
+                            AxisValueLabel()
+                        }
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading)
+                }
                 .chartYAxisLabel("МБ")
                 .chartLegend(position: .bottom, spacing: 8)
-                .frame(height: 190)
-                .padding(.horizontal)
+                .frame(height: 200)
             }
         }
+        .padding(14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal)
     }
 
     private var uptimeChart: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Время работы")
-                .font(.headline)
-                .padding(.horizontal)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Время работы")
+                    .font(.headline)
+                Spacer()
+                if totalSeconds > 0 {
+                    Text("ср. \(Self.duration(avgDailySeconds))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
             if days.allSatisfy({ $0.usage.seconds == 0 }) {
                 emptyHint("Пока пусто — данные появятся после работы туннеля.")
             } else {
-                Chart(days, id: \.day) { item in
-                    BarMark(
-                        x: .value("День", Self.shortDay(item.day)),
-                        y: .value("Часы", item.usage.seconds / 3600.0)
-                    )
-                    .foregroundStyle(Color(hex: 0x17A05E).gradient)
-                    .cornerRadius(3)
+                let labels = visibleLabels
+                let avgHours = avgDailySeconds / 3600.0
+                Chart {
+                    ForEach(days, id: \.day) { item in
+                        BarMark(
+                            x: .value("День", Self.shortDay(item.day)),
+                            y: .value("Часы", item.usage.seconds / 3600.0)
+                        )
+                        .foregroundStyle(Color(hex: 0x17A05E).gradient)
+                        .cornerRadius(4)
+                    }
+                    if avgHours > 0 {
+                        RuleMark(y: .value("Среднее", avgHours))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            .foregroundStyle(.secondary.opacity(0.7))
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks { value in
+                        if let s = value.as(String.self), labels.contains(s) {
+                            AxisValueLabel()
+                        }
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading)
                 }
                 .chartYAxisLabel("часы")
-                .frame(height: 150)
-                .padding(.horizontal)
+                .frame(height: 160)
             }
         }
+        .padding(14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal)
     }
 
     private func emptyHint(_ text: String) -> some View {
@@ -804,14 +979,13 @@ struct StatsView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
     }
 
     // MARK: - Живой пульс (бывшая «статистика туннеля»)
 
     private var livePulse: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Сейчас")
+            Text("Живой пульс")
                 .font(.headline)
             Text(tunnel.stats ?? "Нет данных — туннель не запущен")
                 .font(.system(.footnote, design: .monospaced))
@@ -828,19 +1002,20 @@ struct StatsView: View {
     private var diagnosticsSection: some View {
         Group {
             if !tunnel.statusHistory.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("История статусов (диагностика кнопки)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ForEach(Array(tunnel.statusHistory.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
+                DisclosureGroup("История статусов (\(tunnel.statusHistory.count))") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(tunnel.statusHistory.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 6)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 .padding(.horizontal)
-                .padding(.top, 8)
             }
         }
     }
@@ -893,10 +1068,10 @@ struct AboutView: View {
 
                 // Суть — короткое саммари текущего README.
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("WSBridge — локальный VPN-туннель для iOS. Приложение создаёт виртуальный интерфейс (TUN), встроенный стек lwIP терминирует TCP, и каждый поток переносится зашифрованным WebSocket до гейтвей-эндпоинта.")
+                    Text("WSBridge — лёгкий split-туннель только для Telegram на iOS. Приложение перехватывает IPv4-трафик датацентров Telegram через локальный TUN и встроенный стек lwIP.")
                         .font(.body)
                         .foregroundStyle(.secondary)
-                    Text("Эндпоинты выбираются каскадом (CDN edge → прямые IP → native) с персистентным реестром здоровья. DNS — DoT или DoH на выбор в приложении. Список эндпоинтов обновляется без пересборки.")
+                    Text("Основной режим работает без личного VDS: поддерживаются FakeTLS MTProto (ee) с фрагментацией ClientHello посреди SNI и SOCKS5 с нарезкой CONNECT, а также автоматический failover с реестром здоровья по сетям.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }

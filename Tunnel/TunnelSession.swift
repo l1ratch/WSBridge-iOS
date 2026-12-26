@@ -281,6 +281,7 @@ class TunnelSession {
             let initData = Data(tgPending.prefix(InitParser.handshakeLen))
             guard let parsed = InitParser.parse(initData),
                   let client = FakeTLSMTProtoClient(
+                    connId: connId,
                     endpoint: ep,
                     clientInit: initData,
                     parsedInit: parsed,

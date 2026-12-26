@@ -160,7 +160,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if !rh.isEmpty && !rk.isEmpty {
                 self?.relayHost = rh
                 self?.relayKey = rk
-                EventLog.append("cfg:relay=\(rh)")
+                let relayOn = (proto?.providerConfiguration?["legacyRelayEnabled"] as? Bool) == true
+                EventLog.append("cfg:relay=\(rh)\(relayOn ? "" : "(off)")")
             } else {
                 EventLog.append("cfg:relay=-")
             }

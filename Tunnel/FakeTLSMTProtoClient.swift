@@ -17,6 +17,7 @@ final class FakeTLSMTProtoClient {
     private static let handshakeTimeout: TimeInterval = 7
     private static let maxTLSRecordPayload = 16384
 
+    private let connId: UInt32
     private let endpoint: ProxyEndpoint
     private let secret16: Data
     private let sni: String
@@ -47,6 +48,7 @@ final class FakeTLSMTProtoClient {
     private var onReady: (() -> Void)?
 
     init?(
+        connId: UInt32 = 0,
         endpoint: ProxyEndpoint,
         clientInit: Data,
         parsedInit: InitParser.ParsedInit,
@@ -60,6 +62,7 @@ final class FakeTLSMTProtoClient {
               let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
             return nil
         }
+        self.connId = connId
         self.endpoint = endpoint
         self.secret16 = secret16
         self.sni = sni
@@ -210,7 +213,8 @@ final class FakeTLSMTProtoClient {
                 if !proxyPayload.isEmpty, let enc = self.proxyTxCipher?.update(proxyPayload) {
                     out.append(Self.wrapTLSRecords(enc))
                 }
-                EventLog.append("ft:tx:buf=\(proxyPayload.count)B:dc=\(self.dcIdxRaw):p=0x\(String(self.proxyProtoTag, radix: 16))")
+                EventLog.upBytes += UInt64(out.count)
+                EventLog.append("ft:c\(self.connId):tx:buf=\(proxyPayload.count)B:dc=\(self.dcIdxRaw):p=0x\(String(self.proxyProtoTag, radix: 16))")
                 conn.send(content: out, completion: .contentProcessed { [weak self] sendErr in
                     guard let self, !self.closed else { return }
                     if let sendErr {
@@ -290,6 +294,7 @@ final class FakeTLSMTProtoClient {
             return
         }
         let records = Self.wrapTLSRecords(enc)
+        EventLog.upBytes += UInt64(records.count)
         conn.send(content: records, completion: .contentProcessed { [weak self] err in
             if let err {
                 self?.finish("tx_send_err:\(err)")
@@ -374,7 +379,7 @@ final class FakeTLSMTProtoClient {
     private func finish(_ reason: String = "close") {
         guard !closed else { return }
         closed = true
-        EventLog.append("ft:\(reason)")
+        EventLog.append("ft:c\(connId):\(reason)")
         conn?.cancel()
         conn = nil
         onClose?()
