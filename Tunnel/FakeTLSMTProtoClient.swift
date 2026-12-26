@@ -36,6 +36,12 @@ final class FakeTLSMTProtoClient {
     private var proxyTxCipher: AESCTR?
     private var proxyRxCipher: AESCTR?
 
+    // Конвертация abridged (0xEFEFEFEF) от Telegram iOS <-> padded_intermediate (0xDDDDDDDD)
+    // для FakeTLS `ee`-прокси (именно 0xDDDDDDDD шлёт официальный клиент Telegram с `ee`).
+    private var translateAbridgedToPadded = false
+    private var clientPlainRecvBuf = Data()
+    private var proxyPlainRecvBuf = Data()
+
     private var onData: ((Data) -> Void)?
     private var onClose: (() -> Void)?
     private var onReady: (() -> Void)?
@@ -74,9 +80,12 @@ final class FakeTLSMTProtoClient {
         // Сохраняем параметры для генерации proxyInit при старте.
         self.protoTag = parsedInit.protoTag
         self.dcIdxRaw = parsedInit.dcIdxRaw
+        self.translateAbridgedToPadded = (parsedInit.protoTag == 0xEFEFEFEF)
+        self.proxyProtoTag = self.translateAbridgedToPadded ? 0xDDDDDDDD : parsedInit.protoTag
     }
 
     private let protoTag: UInt32
+    private let proxyProtoTag: UInt32
     private let dcIdxRaw: Int16
 
     func start(
@@ -197,10 +206,11 @@ final class FakeTLSMTProtoClient {
                 out.append(Self.wrapTLSRecord(proxyInit))
                 let buffered = self.pendingPlain
                 self.pendingPlain = Data()
-                if !buffered.isEmpty, let enc = self.proxyTxCipher?.update(buffered) {
+                let proxyPayload = self.translateClientPlain(buffered)
+                if !proxyPayload.isEmpty, let enc = self.proxyTxCipher?.update(proxyPayload) {
                     out.append(Self.wrapTLSRecords(enc))
                 }
-                EventLog.append("ft:tx:buf=\(buffered.count)B:dc=\(self.dcIdxRaw):p=0x\(String(self.protoTag, radix: 16))")
+                EventLog.append("ft:tx:buf=\(proxyPayload.count)B:dc=\(self.dcIdxRaw):p=0x\(String(self.proxyProtoTag, radix: 16))")
                 conn.send(content: out, completion: .contentProcessed { [weak self] sendErr in
                     guard let self, !self.closed else { return }
                     if let sendErr {
@@ -251,9 +261,14 @@ final class FakeTLSMTProtoClient {
             switch type {
             case 0x17: // ApplicationData
                 guard !payload.isEmpty else { continue }
-                guard let plain = proxyRxCipher?.update(payload),
-                      let toClient = clientTxCipher?.update(plain) else {
+                guard let plain = proxyRxCipher?.update(payload) else {
                     finish("rx_decrypt_fail")
+                    return
+                }
+                let clientPlain = translateProxyPlain(plain)
+                guard !clientPlain.isEmpty else { continue }
+                guard let toClient = clientTxCipher?.update(clientPlain) else {
+                    finish("rx_encrypt_fail")
                     return
                 }
                 onData?(toClient)
@@ -268,7 +283,9 @@ final class FakeTLSMTProtoClient {
 
     private func sendProxyPlain(_ plain: Data) {
         guard let conn, !closed else { return }
-        guard let enc = proxyTxCipher?.update(plain) else {
+        let outPlain = translateClientPlain(plain)
+        guard !outPlain.isEmpty else { return }
+        guard let enc = proxyTxCipher?.update(outPlain) else {
             finish("tx_encrypt_fail")
             return
         }
@@ -278,6 +295,80 @@ final class FakeTLSMTProtoClient {
                 self?.finish("tx_send_err:\(err)")
             }
         })
+    }
+
+    // MARK: - abridged (0xEFEFEFEF) <-> padded_intermediate (0xDDDDDDDD)
+
+    private func translateClientPlain(_ data: Data) -> Data {
+        guard translateAbridgedToPadded else { return data }
+        clientPlainRecvBuf.append(data)
+        var out = Data()
+        while !clientPlainRecvBuf.isEmpty {
+            let s = clientPlainRecvBuf.startIndex
+            let first = clientPlainRecvBuf[s]
+            let lenField = first & 0x7F
+            let headerLen: Int
+            let payloadLen: Int
+            if lenField < 0x7F {
+                headerLen = 1
+                payloadLen = Int(lenField) * 4
+            } else {
+                guard clientPlainRecvBuf.count >= 4 else { break }
+                headerLen = 4
+                let w = Int(clientPlainRecvBuf[s + 1])
+                    | (Int(clientPlainRecvBuf[s + 2]) << 8)
+                    | (Int(clientPlainRecvBuf[s + 3]) << 16)
+                payloadLen = w * 4
+            }
+            guard clientPlainRecvBuf.count >= headerLen + payloadLen else { break }
+            let payload = clientPlainRecvBuf.subdata(in: (s + headerLen)..<(s + headerLen + payloadLen))
+            clientPlainRecvBuf.removeSubrange(s..<(s + headerLen + payloadLen))
+
+            let padLen = Int.random(in: 0...15)
+            let totalLen = UInt32(payload.count + padLen)
+            out.append(UInt8(totalLen & 0xFF))
+            out.append(UInt8((totalLen >> 8) & 0xFF))
+            out.append(UInt8((totalLen >> 16) & 0xFF))
+            out.append(UInt8((totalLen >> 24) & 0xFF))
+            out.append(payload)
+            if padLen > 0 {
+                out.append(contentsOf: Self.randomBytes(padLen))
+            }
+        }
+        return out
+    }
+
+    private func translateProxyPlain(_ data: Data) -> Data {
+        guard translateAbridgedToPadded else { return data }
+        proxyPlainRecvBuf.append(data)
+        var out = Data()
+        while proxyPlainRecvBuf.count >= 4 {
+            let s = proxyPlainRecvBuf.startIndex
+            let rawLen = UInt32(proxyPlainRecvBuf[s])
+                | (UInt32(proxyPlainRecvBuf[s + 1]) << 8)
+                | (UInt32(proxyPlainRecvBuf[s + 2]) << 16)
+                | (UInt32(proxyPlainRecvBuf[s + 3]) << 24)
+            let quickAck = (rawLen & 0x80000000) != 0
+            let frameLen = Int(rawLen & 0x7FFFFFFF)
+            guard proxyPlainRecvBuf.count >= 4 + frameLen else { break }
+            // MTProto payload всегда кратен 4 байтам; остаток — случайный padding.
+            let alignedLen = frameLen & ~3
+            let payload = proxyPlainRecvBuf.subdata(in: (s + 4)..<(s + 4 + alignedLen))
+            proxyPlainRecvBuf.removeSubrange(s..<(s + 4 + frameLen))
+
+            let words = payload.count / 4
+            let flag: UInt8 = quickAck ? 0x80 : 0x00
+            if words < 0x7F {
+                out.append(UInt8(words) | flag)
+            } else {
+                out.append(0x7F | flag)
+                out.append(UInt8(words & 0xFF))
+                out.append(UInt8((words >> 8) & 0xFF))
+                out.append(UInt8((words >> 16) & 0xFF))
+            }
+            out.append(payload)
+        }
+        return out
     }
 
     private func finish(_ reason: String = "close") {
@@ -320,11 +411,11 @@ final class FakeTLSMTProtoClient {
             return nil
         }
 
-        // Помещаем proto_tag и dc_idx на смещения 56..62 и шифруем.
-        initBytes[56] = UInt8(protoTag & 0xFF)
-        initBytes[57] = UInt8((protoTag >> 8) & 0xFF)
-        initBytes[58] = UInt8((protoTag >> 16) & 0xFF)
-        initBytes[59] = UInt8((protoTag >> 24) & 0xFF)
+        // Помещаем proto_tag (0xDDDDDDDD для FakeTLS `ee`) и dc_idx на смещения 56..62 и шифруем.
+        initBytes[56] = UInt8(proxyProtoTag & 0xFF)
+        initBytes[57] = UInt8((proxyProtoTag >> 8) & 0xFF)
+        initBytes[58] = UInt8((proxyProtoTag >> 16) & 0xFF)
+        initBytes[59] = UInt8((proxyProtoTag >> 24) & 0xFF)
         let dcU = UInt16(bitPattern: dcIdxRaw)
         initBytes[60] = UInt8(dcU & 0xFF)
         initBytes[61] = UInt8((dcU >> 8) & 0xFF)
