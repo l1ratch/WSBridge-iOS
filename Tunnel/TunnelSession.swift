@@ -40,6 +40,7 @@ class TunnelSession {
     /// Новый основной режим для Telegram: FakeTLS MTProto (`ee`) и SOCKS5 с фрагментацией.
     let tgProxies: [ProxyEndpoint]
     let fragmentEnabled: Bool
+    let fragmentSplitMode: HandshakeFragmenter.SplitMode
     let fragmentDelayPreset: HandshakeFragmenter.DelayPreset
     /// Отдельно включаемые резервные / устаревшие транспорты (по умолчанию выключены).
     let legacyRelayEnabled: Bool
@@ -82,6 +83,7 @@ class TunnelSession {
          frontsDisabled: Bool = false,
          tgProxies: [ProxyEndpoint] = [],
          fragmentEnabled: Bool = true,
+         fragmentSplitMode: HandshakeFragmenter.SplitMode = .normal,
          fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto,
          legacyRelayEnabled: Bool = false,
          legacyWorkerEnabled: Bool = false,
@@ -103,6 +105,7 @@ class TunnelSession {
         self.frontsDisabled = frontsDisabled
         self.tgProxies = tgProxies
         self.fragmentEnabled = fragmentEnabled
+        self.fragmentSplitMode = fragmentSplitMode
         self.fragmentDelayPreset = fragmentDelayPreset
         self.legacyRelayEnabled = legacyRelayEnabled
         self.legacyWorkerEnabled = legacyWorkerEnabled
@@ -286,6 +289,7 @@ class TunnelSession {
                     clientInit: initData,
                     parsedInit: parsed,
                     fragmentEnabled: fragmentEnabled,
+                    splitMode: fragmentSplitMode,
                     delayPreset: fragmentDelayPreset
                   ) else {
                 FrontHealthRegistry.recordFailure(ep.healthKey, transport: "mtproto_faketls", networkProfile: networkProfile)
@@ -352,6 +356,8 @@ class TunnelSession {
                 domain: dst,
                 port: dstPort,
                 fragmentConnect: fragmentEnabled,
+                fragmentSplitMode: fragmentSplitMode,
+                fragmentDelayPreset: fragmentDelayPreset,
                 fragmentDelayMs: delayMs
             ) { [weak self] stream in
                 guard let self else { return }

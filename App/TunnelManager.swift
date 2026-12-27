@@ -277,6 +277,9 @@ final class TunnelManager: ObservableObject {
         didSet { UserDefaults.standard.set(fragmentEnabled, forKey: "fragmentEnabled") }
     }
     /// Режим паузы фрагментации: `"auto"` / `"soft"` / `"article"`.
+    @Published var fragmentSplitMode: String = UserDefaults.standard.string(forKey: "fragmentSplitMode") ?? "normal" {
+        didSet { UserDefaults.standard.set(fragmentSplitMode, forKey: "fragmentSplitMode") }
+    }
     @Published var fragmentDelayMode: String = UserDefaults.standard.string(forKey: "fragmentDelayMode") ?? "auto" {
         didSet { UserDefaults.standard.set(fragmentDelayMode, forKey: "fragmentDelayMode") }
     }
@@ -1576,6 +1579,7 @@ final class TunnelManager: ObservableObject {
             config["tgProxies"] = validTGProxies as NSArray
         }
         config["fragmentEnabled"] = fragmentEnabled as NSNumber
+        config["fragmentSplitMode"] = fragmentSplitMode as NSString
         config["fragmentDelay"] = fragmentDelayMode as NSString
         config["legacyRelayEnabled"] = legacyRelayEnabled as NSNumber
         config["legacyWorkerEnabled"] = legacyWorkerEnabled as NSNumber

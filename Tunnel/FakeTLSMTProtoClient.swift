@@ -22,6 +22,7 @@ final class FakeTLSMTProtoClient {
     private let secret16: Data
     private let sni: String
     private let fragmentEnabled: Bool
+    private let splitMode: HandshakeFragmenter.SplitMode
     private let delayPreset: HandshakeFragmenter.DelayPreset
     private let queue = DispatchQueue(label: "com.l1ratch.WSBridge.faketls")
 
@@ -53,6 +54,7 @@ final class FakeTLSMTProtoClient {
         clientInit: Data,
         parsedInit: InitParser.ParsedInit,
         fragmentEnabled: Bool,
+        splitMode: HandshakeFragmenter.SplitMode = .normal,
         delayPreset: HandshakeFragmenter.DelayPreset
     ) {
         guard endpoint.kind == .mtprotoFakeTLS,
@@ -67,6 +69,7 @@ final class FakeTLSMTProtoClient {
         self.secret16 = secret16
         self.sni = sni
         self.fragmentEnabled = fragmentEnabled
+        self.splitMode = splitMode
         self.delayPreset = delayPreset
         _ = nwPort
 
@@ -165,9 +168,16 @@ final class FakeTLSMTProtoClient {
             self.readServerHandshake(conn: conn, clientRandom: clientRandom, acc: Data())
         }
         if fragmentEnabled {
-            let parts = HandshakeFragmenter.splitTLSClientHello(hello)
-            let delay = delayPreset.delayMs(forSOCKS5: false)
-            HandshakeFragmenter.sendFragmented(conn: conn, parts: parts, delayMs: delay, queue: queue, completion: sendDone)
+            let chunks = HandshakeFragmenter.splitTLSClientHelloChunks(hello, mode: splitMode)
+            HandshakeFragmenter.sendChunks(
+                conn: conn,
+                chunks: chunks,
+                splitMode: splitMode,
+                delayPreset: delayPreset,
+                forSOCKS5: false,
+                queue: queue,
+                completion: sendDone
+            )
         } else {
             conn.send(content: hello, completion: .contentProcessed(sendDone))
         }
@@ -467,7 +477,13 @@ final class FakeTLSMTProtoClient {
     /// Строит `TLS 1.3 ClientHello` с валидным HMAC-SHA256 в поле `random`.
     static func buildClientHello(sni: String, secret16: Data) -> (record: Data, clientRandom: Data) {
         let sniBytes = [UInt8](sni.utf8)
-        var exts = Data()
+        let greaseValues: [UInt16] = [
+            0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
+            0x8A8A, 0x9A9A, 0xAAAA, 0xBABA, 0xCACA, 0xDADA, 0xEAEA, 0xFAFA
+        ]
+        let greaseCipher = greaseValues.randomElement()!
+        let greaseGroup = greaseValues.randomElement()!
+        let greaseVer = greaseValues.randomElement()!
 
         // 0x0000: server_name (SNI)
         var sniExt = Data()
@@ -476,24 +492,14 @@ final class FakeTLSMTProtoClient {
         sniExt.append(0x00) // host_name
         appendU16(&sniExt, sniBytes.count)
         sniExt.append(contentsOf: sniBytes)
-        appendExt(&exts, type: 0x0000, body: sniExt)
 
-        // 0x0017: extended_master_secret
-        appendExt(&exts, type: 0x0017, body: Data())
-
-        // 0xff01: renegotiation_info
-        appendExt(&exts, type: 0xFF01, body: Data([0x00]))
-
-        // 0x000a: supported_groups (x25519, secp256r1, secp384r1)
+        // 0x000a: supported_groups (GREASE, x25519, secp256r1, secp384r1)
         var groups = Data()
-        appendU16(&groups, 6)
+        appendU16(&groups, 8)
+        appendU16(&groups, Int(greaseGroup))
         appendU16(&groups, 0x001D)
         appendU16(&groups, 0x0017)
         appendU16(&groups, 0x0018)
-        appendExt(&exts, type: 0x000A, body: groups)
-
-        // 0x000b: ec_point_formats
-        appendExt(&exts, type: 0x000B, body: Data([0x01, 0x00]))
 
         // 0x0010: ALPN (h2, http/1.1)
         var alpn = Data()
@@ -502,29 +508,48 @@ final class FakeTLSMTProtoClient {
         appendU16(&alpn, 1 + h2.count + 1 + http11.count)
         alpn.append(UInt8(h2.count)); alpn.append(contentsOf: h2)
         alpn.append(UInt8(http11.count)); alpn.append(contentsOf: http11)
-        appendExt(&exts, type: 0x0010, body: alpn)
 
         // 0x000d: signature_algorithms
         let sigAlgs: [UInt16] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
         var sigBody = Data()
         appendU16(&sigBody, sigAlgs.count * 2)
         for s in sigAlgs { appendU16(&sigBody, Int(s)) }
-        appendExt(&exts, type: 0x000D, body: sigBody)
 
-        // 0x002b: supported_versions (TLS 1.3, TLS 1.2)
-        appendExt(&exts, type: 0x002B, body: Data([0x04, 0x03, 0x04, 0x03, 0x03]))
+        // 0x002b: supported_versions (GREASE, TLS 1.3, TLS 1.2)
+        var supVer = Data([0x06])
+        appendU16(&supVer, Int(greaseVer))
+        appendU16(&supVer, 0x0304)
+        appendU16(&supVer, 0x0303)
 
-        // 0x002d: psk_key_exchange_modes
-        appendExt(&exts, type: 0x002D, body: Data([0x01, 0x01]))
-
-        // 0x0033: key_share (x25519 random 32B)
+        // 0x0033: key_share (GREASE 1B + x25519 random 32B)
         let pubKey = randomBytes(32)
         var ks = Data()
-        appendU16(&ks, 2 + 2 + 32)
+        appendU16(&ks, (2 + 2 + 1) + (2 + 2 + 32))
+        appendU16(&ks, Int(greaseGroup))
+        appendU16(&ks, 1)
+        ks.append(0x00)
         appendU16(&ks, 0x001D)
         appendU16(&ks, 32)
         ks.append(contentsOf: pubKey)
-        appendExt(&exts, type: 0x0033, body: ks)
+
+        var extList: [(Int, Data)] = [
+            (0x0000, sniExt),
+            (0x0017, Data()),
+            (0xFF01, Data([0x00])),
+            (0x000A, groups),
+            (0x000B, Data([0x01, 0x00])),
+            (0x0010, alpn),
+            (0x000D, sigBody),
+            (0x002B, supVer),
+            (0x002D, Data([0x01, 0x01])),
+            (0x0033, ks),
+        ]
+        extList.shuffle()
+
+        var exts = Data()
+        for (extType, extBody) in extList {
+            appendExt(&exts, type: extType, body: extBody)
+        }
 
         // Handshake body
         var body = Data()
@@ -535,6 +560,7 @@ final class FakeTLSMTProtoClient {
         body.append(contentsOf: sessionID)
 
         let ciphers: [UInt16] = [
+            greaseCipher,
             0x1301, 0x1302, 0x1303,
             0xC02B, 0xC02F, 0xC02C, 0xC030,
             0xCCA9, 0xCCA8, 0xC013, 0xC014

@@ -3,13 +3,26 @@ import Network
 
 /// Хелпер фрагментации исходящего TCP-хендшейка (без зависимостей).
 /// Применяется ТОЛЬКО к первому хендшейку нового TCP-соединения:
-/// - `FakeTLS MTProto`: режет `TLS ClientHello` посреди поля `SNI` (2 сегмента).
-/// - `SOCKS5`: режет пакет `CONNECT` на `[:4]` + пауза + `[4:]`.
+/// - Режим `normal`: 2 сегмента (`ClientHello` посреди `SNI`, `SOCKS5 CONNECT` на `[:4]+[4:]`).
+/// - Режим `extreme`: 3–5 случайных сегментов (минимум один разрез внутри `SNI`
+///   для `ee`, первый разрез в `2..4` байта для `SOCKS5`) со случайным jitter.
 /// Критично выставлять `TCP_NODELAY` (`NWProtocolTCP.Options.noDelay = true`),
-/// чтобы алгоритм Нейгла не склеил два `send()` обратно в один сегмент.
+/// чтобы алгоритм Нейгла не склеил сегменты обратно в один пакет.
 enum HandshakeFragmenter {
+    enum SplitMode: String, CaseIterable {
+        case normal
+        case extreme
+
+        var title: String {
+            switch self {
+            case .normal: return "Обычный"
+            case .extreme: return "Экстремальный"
+            }
+        }
+    }
+
     enum DelayPreset: String, CaseIterable {
-        /// Авто: случайная пауза 15–35 мс (для FakeTLS).
+        /// Авто: случайная пауза 15–35 мс (для FakeTLS) / 50 мс (для SOCKS5).
         case auto
         /// Мягко: случайная пауза 15–30 мс.
         case soft
@@ -26,6 +39,17 @@ enum HandshakeFragmenter {
                 return 50
             }
         }
+
+        func extremeDelayMs() -> Int {
+            switch self {
+            case .auto:
+                return Int.random(in: 10...45)
+            case .soft:
+                return Int.random(in: 10...30)
+            case .article:
+                return 50
+            }
+        }
     }
 
     /// TCP-параметры с выключенным алгоритмом Нейгла (`TCP_NODELAY`).
@@ -38,7 +62,6 @@ enum HandshakeFragmenter {
     }
 
     /// Делит `TLS ClientHello` на 2 сегмента прямо посреди имени хоста SNI.
-    /// Если SNI не найден, fallback на разрез сразу после заголовка TLS-записи (байт 5).
     static func splitTLSClientHello(_ data: Data) -> (Data, Data) {
         if let range = TLSSNI.sniRange(in: data), range.count >= 2 {
             let mid = range.lowerBound + (range.count / 2)
@@ -51,10 +74,60 @@ enum HandshakeFragmenter {
         return (data, Data())
     }
 
+    static func splitTLSClientHelloChunks(_ data: Data, mode: SplitMode) -> [Data] {
+        guard mode == .extreme, data.count >= 12 else {
+            let (p1, p2) = splitTLSClientHello(data)
+            return p2.isEmpty ? [p1] : [p1, p2]
+        }
+        let targetChunks = Int.random(in: 3...5)
+        let neededCuts = targetChunks - 1
+        var cuts = Set<Int>()
+        if let range = TLSSNI.sniRange(in: data), range.count >= 2 {
+            cuts.insert(Int.random(in: (range.lowerBound + 1)..<range.upperBound))
+        } else {
+            cuts.insert(5)
+        }
+        var tries = 0
+        while cuts.count < neededCuts && tries < 32 {
+            cuts.insert(Int.random(in: 5..<(data.count - 1)))
+            tries += 1
+        }
+        return slice(data, cuts: cuts.sorted())
+    }
+
     /// Делит `SOCKS5 CONNECT` (`0x05 0x01 0x00 <ATYP> ...`) на `[:4]` и `[4:]`.
     static func splitSOCKS5Connect(_ data: Data) -> (Data, Data) {
         guard data.count > 4 else { return (data, Data()) }
         return (data.subdata(in: 0..<4), data.subdata(in: 4..<data.count))
+    }
+
+    static func splitSOCKS5ConnectChunks(_ data: Data, mode: SplitMode) -> [Data] {
+        guard mode == .extreme, data.count >= 6 else {
+            let (p1, p2) = splitSOCKS5Connect(data)
+            return p2.isEmpty ? [p1] : [p1, p2]
+        }
+        let targetChunks = min(Int.random(in: 3...5), data.count)
+        let neededCuts = targetChunks - 1
+        var cuts = Set<Int>()
+        let firstMax = min(4, data.count - 1)
+        cuts.insert(Int.random(in: 2...firstMax))
+        var tries = 0
+        while cuts.count < neededCuts && tries < 32 {
+            cuts.insert(Int.random(in: 1..<data.count))
+            tries += 1
+        }
+        return slice(data, cuts: cuts.sorted())
+    }
+
+    private static func slice(_ data: Data, cuts: [Int]) -> [Data] {
+        var out: [Data] = []
+        var prev = 0
+        for c in cuts where c > prev && c < data.count {
+            out.append(data.subdata(in: prev..<c))
+            prev = c
+        }
+        out.append(data.subdata(in: prev..<data.count))
+        return out
     }
 
     /// Последовательно отправляет две части с паузой `delayMs` между ними.
@@ -65,22 +138,50 @@ enum HandshakeFragmenter {
         queue: DispatchQueue = .global(qos: .userInitiated),
         completion: @escaping (Error?) -> Void
     ) {
-        guard !parts.1.isEmpty else {
-            conn.send(content: parts.0, completion: .contentProcessed { err in
-                completion(err)
-            })
+        let list = parts.1.isEmpty ? [parts.0] : [parts.0, parts.1]
+        sendChunks(
+            conn: conn,
+            chunks: list,
+            splitMode: .normal,
+            delayPreset: delayMs == 50 ? .article : .auto,
+            forSOCKS5: false,
+            queue: queue,
+            completion: completion
+        )
+    }
+
+    static func sendChunks(
+        conn: NWConnection,
+        chunks: [Data],
+        splitMode: SplitMode,
+        delayPreset: DelayPreset,
+        forSOCKS5: Bool,
+        queue: DispatchQueue = .global(qos: .userInitiated),
+        completion: @escaping (Error?) -> Void
+    ) {
+        let filtered = chunks.filter { !$0.isEmpty }
+        guard !filtered.isEmpty else {
+            completion(nil)
             return
         }
-        conn.send(content: parts.0, completion: .contentProcessed { err in
-            if let err {
-                completion(err)
-                return
-            }
-            queue.asyncAfter(deadline: .now() + .milliseconds(max(0, delayMs))) {
-                conn.send(content: parts.1, completion: .contentProcessed { err2 in
-                    completion(err2)
-                })
-            }
-        })
+        func sendAt(_ idx: Int) {
+            conn.send(content: filtered[idx], completion: .contentProcessed { err in
+                if let err {
+                    completion(err)
+                    return
+                }
+                if idx + 1 >= filtered.count {
+                    completion(nil)
+                    return
+                }
+                let delay = (splitMode == .extreme)
+                    ? delayPreset.extremeDelayMs()
+                    : delayPreset.delayMs(forSOCKS5: forSOCKS5)
+                queue.asyncAfter(deadline: .now() + .milliseconds(max(0, delay))) {
+                    sendAt(idx + 1)
+                }
+            })
+        }
+        sendAt(0)
     }
 }

@@ -16,6 +16,8 @@ enum ProxyClient {
     /// стороне прокси). HTTP: CONNECT host:port.
     static func connect(endpoint: ProxyEndpoint, domain: String, port: UInt16,
                         fragmentConnect: Bool = false,
+                        fragmentSplitMode: HandshakeFragmenter.SplitMode = .normal,
+                        fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto,
                         fragmentDelayMs: Int = 50,
                         ready: @escaping (ProxyStream?) -> Void) {
         let params = HandshakeFragmenter.makeTCPParameters(noDelay: true)
@@ -39,6 +41,8 @@ enum ProxyClient {
                     socks5Handshake(conn: conn, endpoint: endpoint,
                                     domain: domain, port: port,
                                     fragmentConnect: fragmentConnect,
+                                    fragmentSplitMode: fragmentSplitMode,
+                                    fragmentDelayPreset: fragmentDelayPreset,
                                     fragmentDelayMs: fragmentDelayMs,
                                     done: finishOnce)
                 case .http:
@@ -78,6 +82,8 @@ enum ProxyClient {
     private static func socks5Handshake(conn: NWConnection, endpoint: ProxyEndpoint,
                                          domain: String, port: UInt16,
                                          fragmentConnect: Bool,
+                                         fragmentSplitMode: HandshakeFragmenter.SplitMode,
+                                         fragmentDelayPreset: HandshakeFragmenter.DelayPreset,
                                          fragmentDelayMs: Int,
                                          done: @escaping (ProxyStream?) -> Void) {
         let hasAuth = endpoint.user != nil
@@ -99,6 +105,8 @@ enum ProxyClient {
                     socks5Connect(conn: conn, endpoint: endpoint,
                                   domain: domain, port: port,
                                   fragmentConnect: fragmentConnect,
+                                  fragmentSplitMode: fragmentSplitMode,
+                                  fragmentDelayPreset: fragmentDelayPreset,
                                   fragmentDelayMs: fragmentDelayMs,
                                   done: done)
                 } else if data[1] == 0x02, let user = endpoint.user {
@@ -116,6 +124,8 @@ enum ProxyClient {
                             socks5Connect(conn: conn, endpoint: endpoint,
                                           domain: domain, port: port,
                                           fragmentConnect: fragmentConnect,
+                                          fragmentSplitMode: fragmentSplitMode,
+                                          fragmentDelayPreset: fragmentDelayPreset,
                                           fragmentDelayMs: fragmentDelayMs,
                                           done: done)
                         }
@@ -132,6 +142,8 @@ enum ProxyClient {
     private static func socks5Connect(conn: NWConnection, endpoint: ProxyEndpoint,
                                       domain: String, port: UInt16,
                                       fragmentConnect: Bool,
+                                      fragmentSplitMode: HandshakeFragmenter.SplitMode,
+                                      fragmentDelayPreset: HandshakeFragmenter.DelayPreset,
                                       fragmentDelayMs: Int,
                                       done: @escaping (ProxyStream?) -> Void) {
         var req = Data([0x05, 0x01, 0x00])
@@ -176,8 +188,15 @@ enum ProxyClient {
             }
         }
         if fragmentConnect {
-            let parts = HandshakeFragmenter.splitSOCKS5Connect(req)
-            HandshakeFragmenter.sendFragmented(conn: conn, parts: parts, delayMs: fragmentDelayMs, completion: afterSend)
+            let chunks = HandshakeFragmenter.splitSOCKS5ConnectChunks(req, mode: fragmentSplitMode)
+            HandshakeFragmenter.sendChunks(
+                conn: conn,
+                chunks: chunks,
+                splitMode: fragmentSplitMode,
+                delayPreset: fragmentDelayPreset,
+                forSOCKS5: true,
+                completion: afterSend
+            )
         } else {
             conn.send(content: req, completion: .contentProcessed(afterSend))
         }

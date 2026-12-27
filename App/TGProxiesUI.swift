@@ -18,6 +18,12 @@ struct TGProxiesView: View {
                 Toggle("Включить фрагментацию", isOn: $tunnel.fragmentEnabled)
                     .disabled(isLocked)
                 if tunnel.fragmentEnabled {
+                    Picker("Режим резки", selection: $tunnel.fragmentSplitMode) {
+                        Text("Обычный").tag("normal")
+                        Text("Экстремальный").tag("extreme")
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isLocked)
                     Picker("Задержка между сегментами", selection: $tunnel.fragmentDelayMode) {
                         Text("Авто (15–35 / 50 мс)").tag("auto")
                         Text("Мягко (15–30 мс)").tag("soft")
