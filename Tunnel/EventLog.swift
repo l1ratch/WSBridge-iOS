@@ -46,12 +46,17 @@ enum EventLog {
     static var inV4tcp: UInt64 = 0
     static var inV6: UInt64 = 0
     static var inOther: UInt64 = 0
+    // Активный прокси Telegram (для отображения в UI).
+    static var activeProxyKey: String? = nil
+    static var activeProxyRttMs: Int = 0
 
     /// Начало нового прогона. Вызывается из startTunnel ДО первого append.
     /// Прошлые файлы не трогаем — они остаются доступны через journal().
     static func beginRun() {
         lock.lock(); defer { lock.unlock() }
         entries = []
+        activeProxyKey = nil
+        activeProxyRttMs = 0
         closeLocked()
 
         try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)

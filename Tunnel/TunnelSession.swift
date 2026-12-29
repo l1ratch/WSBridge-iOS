@@ -39,6 +39,7 @@ class TunnelSession {
     let frontsDisabled: Bool
     /// Новый основной режим для Telegram: FakeTLS MTProto (`ee`) и SOCKS5 с фрагментацией.
     let tgProxies: [ProxyEndpoint]
+    let selectedTGProxyKey: String
     let fragmentEnabled: Bool
     let fragmentSplitMode: HandshakeFragmenter.SplitMode
     let fragmentDelayPreset: HandshakeFragmenter.DelayPreset
@@ -82,8 +83,9 @@ class TunnelSession {
          tlsFirst: Bool = false,
          frontsDisabled: Bool = false,
          tgProxies: [ProxyEndpoint] = [],
+         selectedTGProxyKey: String = "",
          fragmentEnabled: Bool = true,
-         fragmentSplitMode: HandshakeFragmenter.SplitMode = .normal,
+         fragmentSplitMode: HandshakeFragmenter.SplitMode = .enhanced,
          fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto,
          legacyRelayEnabled: Bool = false,
          legacyWorkerEnabled: Bool = false,
@@ -104,6 +106,7 @@ class TunnelSession {
         self.tlsFirst = tlsFirst
         self.frontsDisabled = frontsDisabled
         self.tgProxies = tgProxies
+        self.selectedTGProxyKey = selectedTGProxyKey
         self.fragmentEnabled = fragmentEnabled
         self.fragmentSplitMode = fragmentSplitMode
         self.fragmentDelayPreset = fragmentDelayPreset
@@ -253,8 +256,14 @@ class TunnelSession {
         if tgOrderedProxies.isEmpty {
             let keys = tgProxies.map(\.healthKey)
             let (orderedKeys, _) = FrontHealthRegistry.orderAndFilter(keys)
-            let ordered = orderedKeys.compactMap { k in tgProxies.first(where: { $0.healthKey == k }) }
-            tgOrderedProxies = ordered.isEmpty ? tgProxies : ordered
+            var ordered = orderedKeys.compactMap { k in tgProxies.first(where: { $0.healthKey == k }) }
+            if ordered.isEmpty { ordered = tgProxies }
+            if !selectedTGProxyKey.isEmpty,
+               let pinned = tgProxies.first(where: { $0.healthKey == selectedTGProxyKey }) {
+                ordered.removeAll { $0.healthKey == selectedTGProxyKey }
+                ordered.insert(pinned, at: 0)
+            }
+            tgOrderedProxies = ordered
         }
         guard tgProxyAttemptIndex < tgOrderedProxies.count else {
             if allowLegacyFallback && (legacyRelayEnabled || legacyWorkerEnabled || legacyKwsEnabled) {
@@ -322,6 +331,8 @@ class TunnelSession {
                             self.tgProxyFirstData = true
                             self.tgPending = Data()
                             let rtt = self.tgProxyConnectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
+                            EventLog.activeProxyKey = ep.healthKey
+                            if let rtt { EventLog.activeProxyRttMs = rtt }
                             FrontHealthRegistry.recordSuccess(ep.healthKey, transport: tag, rttMs: rtt, networkProfile: self.networkProfile)
                         }
                         EventLog.wsDown += UInt64(data.count)
@@ -370,6 +381,8 @@ class TunnelSession {
                     }
                     self.proxyStream = stream
                     let rtt = self.tgProxyConnectStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
+                    EventLog.activeProxyKey = ep.healthKey
+                    if let rtt { EventLog.activeProxyRttMs = rtt }
                     FrontHealthRegistry.recordSuccess(ep.healthKey, transport: tag, rttMs: rtt, networkProfile: self.networkProfile)
                     self.postEvent("tg_up:c\(self.connId):\(tag)")
                     let buffered = self.tgPending

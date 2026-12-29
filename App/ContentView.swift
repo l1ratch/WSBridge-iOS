@@ -209,12 +209,22 @@ struct ContentView: View {
     private var activeModeLabel: String {
         let count = tunnel.tgProxyURLs.count
         if count > 0 {
-            let frag = tunnel.fragmentEnabled ? "+frag" : ""
-            return count == 1 ? "Telegram прокси\(frag)" : "Telegram · \(count) прокси\(frag)"
+            let rtt = (tunnel.status == .connected && tunnel.activeTGProxyRttMs > 0)
+                ? " · \(tunnel.activeTGProxyRttMs) мс"
+                : ""
+            if tunnel.selectedTGProxyKey.isEmpty {
+                return "Авто\(rtt)"
+            }
+            if let ep = tunnel.tgProxyURLs.compactMap({ ProxyEndpoint.parse($0) })
+                .first(where: { $0.healthKey == tunnel.selectedTGProxyKey }) {
+                let short = ep.host.split(separator: ".").first.map(String.init) ?? ep.host
+                return "\(short)\(rtt)"
+            }
+            return "Авто\(rtt)"
         }
-        if tunnel.legacyRelayEnabled { return "Резерв: реле VDS" }
-        if tunnel.legacyWorkerEnabled { return "Резерв: CF Worker" }
-        if tunnel.legacyKwsEnabled { return "Резерв: kws-фронты" }
+        if tunnel.legacyRelayEnabled { return "Резерв: реле" }
+        if tunnel.legacyWorkerEnabled { return "Резерв: Worker" }
+        if tunnel.legacyKwsEnabled { return "Резерв: kws" }
         return "Добавить прокси"
     }
 }

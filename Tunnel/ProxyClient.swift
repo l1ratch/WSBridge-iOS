@@ -16,7 +16,7 @@ enum ProxyClient {
     /// стороне прокси). HTTP: CONNECT host:port.
     static func connect(endpoint: ProxyEndpoint, domain: String, port: UInt16,
                         fragmentConnect: Bool = false,
-                        fragmentSplitMode: HandshakeFragmenter.SplitMode = .normal,
+                        fragmentSplitMode: HandshakeFragmenter.SplitMode = .enhanced,
                         fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto,
                         fragmentDelayMs: Int = 50,
                         ready: @escaping (ProxyStream?) -> Void) {

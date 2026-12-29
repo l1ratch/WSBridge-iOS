@@ -20,7 +20,7 @@ struct TGProxiesView: View {
                 if tunnel.fragmentEnabled {
                     Picker("Режим резки", selection: $tunnel.fragmentSplitMode) {
                         Text("Обычный").tag("normal")
-                        Text("Экстремальный").tag("extreme")
+                        Text("Улучшенный").tag("enhanced")
                     }
                     .pickerStyle(.segmented)
                     .disabled(isLocked)
@@ -41,30 +41,81 @@ struct TGProxiesView: View {
                     Text("Добавьте `tg://proxy?…&secret=ee…` или `socks5://[user:pass@]host:port`.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        tunnel.selectedTGProxyKey = ""
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Авто")
+                                    .foregroundStyle(.primary)
+                                Text("Сам выбирает рабочий прокси и переключается при сбое")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if tunnel.selectedTGProxyKey.isEmpty {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                    .disabled(isLocked)
                 }
                 ForEach(tunnel.tgProxyURLs.indices, id: \.self) { idx in
                     let raw = tunnel.tgProxyURLs[idx]
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(ProxyEndpoint.display(of: raw))
-                                .font(.callout.monospaced())
-                                .lineLimit(2)
-                            if let probeOpt = tunnel.tgProxyProbe[raw] {
-                                if let ms = probeOpt {
-                                    Text("доступен · \(ms) мс")
-                                        .font(.caption)
-                                        .foregroundStyle(ms > 1000 ? .orange : .green)
-                                } else {
-                                    Text("недоступен")
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
+                    let parsed = ProxyEndpoint.parse(raw)
+                    let key = parsed?.healthKey ?? ""
+                    let isSelected = !key.isEmpty && tunnel.selectedTGProxyKey == key
+                    let isActive = !key.isEmpty && tunnel.status == .connected && tunnel.activeTGProxyKey == key
+                    Button {
+                        if !key.isEmpty { tunnel.selectedTGProxyKey = key }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(isActive ? Color.green : Color.secondary.opacity(0.35))
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(parsed.map { "\($0.host):\($0.port)" } ?? raw)
+                                    .font(.callout.monospaced())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    if isActive {
+                                        Text(tunnel.activeTGProxyRttMs > 0 ? "Активен · \(tunnel.activeTGProxyRttMs) мс" : "Активен")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    } else if let probeOpt = tunnel.tgProxyProbe[raw] {
+                                        if let ms = probeOpt {
+                                            Text("\(ms) мс")
+                                                .font(.caption)
+                                                .foregroundStyle(ms > 1000 ? .orange : .green)
+                                        } else {
+                                            Text("недоступен")
+                                                .font(.caption)
+                                                .foregroundStyle(.red)
+                                        }
+                                    } else if let ep = parsed {
+                                        Text(ep.kind == .mtprotoFakeTLS ? "FakeTLS" : "SOCKS5")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         }
-                        Spacer()
                     }
+                    .disabled(isLocked)
                 }
                 .onDelete { offsets in
+                    for i in offsets {
+                        let k = ProxyEndpoint.parse(tunnel.tgProxyURLs[i])?.healthKey
+                        if k == tunnel.selectedTGProxyKey { tunnel.selectedTGProxyKey = "" }
+                    }
                     tunnel.tgProxyURLs.remove(atOffsets: offsets)
                 }
                 .disabled(isLocked)

@@ -54,7 +54,7 @@ final class FakeTLSMTProtoClient {
         clientInit: Data,
         parsedInit: InitParser.ParsedInit,
         fragmentEnabled: Bool,
-        splitMode: HandshakeFragmenter.SplitMode = .normal,
+        splitMode: HandshakeFragmenter.SplitMode = .enhanced,
         delayPreset: HandshakeFragmenter.DelayPreset
     ) {
         guard endpoint.kind == .mtprotoFakeTLS,

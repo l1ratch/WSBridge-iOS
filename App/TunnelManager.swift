@@ -272,12 +272,22 @@ final class TunnelManager: ObservableObject {
     /// Результаты пробы `tgProxyURLs` (RTT в мс или `nil`).
     @Published var tgProxyProbe: [String: Int?] = [:]
     @Published var tgProxyProbeRunning: Bool = false
+    /// Выбранный прокси Telegram: "" = Авто (по здоровью), иначе `ep.healthKey`.
+    @Published var selectedTGProxyKey: String = UserDefaults.standard.string(forKey: "selectedTGProxyKey") ?? "" {
+        didSet { UserDefaults.standard.set(selectedTGProxyKey, forKey: "selectedTGProxyKey") }
+    }
+    /// Живое состояние из расширения (обновляется через `"stats"` IPC).
+    @Published var activeTGProxyKey: String = ""
+    @Published var activeTGProxyRttMs: Int = 0
     /// Фрагментация исходящих хендшейков (`ClientHello` / `SOCKS5 CONNECT`).
     @Published var fragmentEnabled: Bool = (UserDefaults.standard.object(forKey: "fragmentEnabled") as? Bool) ?? true {
         didSet { UserDefaults.standard.set(fragmentEnabled, forKey: "fragmentEnabled") }
     }
-    /// Режим паузы фрагментации: `"auto"` / `"soft"` / `"article"`.
-    @Published var fragmentSplitMode: String = UserDefaults.standard.string(forKey: "fragmentSplitMode") ?? "normal" {
+    /// Режим резки: `"enhanced"` (Улучшенный, по умолчанию) / `"normal"` (Обычный).
+    @Published var fragmentSplitMode: String = {
+        let saved = UserDefaults.standard.string(forKey: "fragmentSplitMode") ?? "enhanced"
+        return saved == "normal" ? "normal" : "enhanced"
+    }() {
         didSet { UserDefaults.standard.set(fragmentSplitMode, forKey: "fragmentSplitMode") }
     }
     @Published var fragmentDelayMode: String = UserDefaults.standard.string(forKey: "fragmentDelayMode") ?? "auto" {
@@ -1152,6 +1162,8 @@ final class TunnelManager: ObservableObject {
     /// Последний снапшот счётчиков от расширения (монотонные, в рамках
     /// текущего запуска туннеля) — от него считаются дельты.
     private var lastSnapshot: (up: UInt64, down: UInt64, at: Date)?
+    private var lastStatsSessionId: Int?
+    private var statsPollTask: Task<Void, Never>?
     /// Время, когда туннель стал .connected в этот раз.
     private var connectedSince: Date?
 
@@ -1244,22 +1256,48 @@ final class TunnelManager: ObservableObject {
             }
         }
         guard let reply,
-              let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any],
-              let up = json["upBytes"] as? UInt64,
-              let down = json["rxBytes"] as? UInt64
+              let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any]
         else { return }
+        if let active = json["activeProxy"] as? String {
+            activeTGProxyKey = active
+        }
+        if let rttNum = json["activeProxyRtt"] as? NSNumber {
+            activeTGProxyRttMs = rttNum.intValue
+        }
+        let up = ((json["txBytes"] ?? json["rxBytes"]) as? NSNumber)?.uint64Value ?? 0
+        let down = ((json["wsDown"]) as? NSNumber)?.uint64Value ?? 0
+        let sessionId = (json["sessionId"] as? NSNumber)?.intValue
         let now = Date()
-        if let last = lastSnapshot {
-            let dUp = up >= last.up ? up - last.up : 0   // перезапуск счётчиков = 0
-            let dDown = down >= last.down ? down - last.down : 0
-            if dUp > 0 || dDown > 0 {
-                mutateDay(Self.dayKey(now)) {
-                    $0.upBytes += dUp
-                    $0.downBytes += dDown
-                }
+        if sessionId != lastStatsSessionId {
+            // Новый запуск туннеля: считаем все байты с нуля, не теряя первый снапшот.
+            lastStatsSessionId = sessionId
+            lastSnapshot = (0, 0, now)
+        }
+        let last = lastSnapshot ?? (0, 0, now)
+        let dUp = up >= last.up ? up - last.up : up
+        let dDown = down >= last.down ? down - last.down : down
+        if dUp > 0 || dDown > 0 {
+            mutateDay(Self.dayKey(now)) {
+                $0.upBytes += dUp
+                $0.downBytes += dDown
             }
         }
         lastSnapshot = (up, down, now)
+    }
+
+    private func startStatsPolling() {
+        guard statsPollTask == nil else { return }
+        statsPollTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                await self.recordUsageSnapshot()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func stopStatsPolling() {
+        statsPollTask?.cancel()
+        statsPollTask = nil
     }
 
     /// Смена статуса: фиксируем включение/выключение сессии.
@@ -1268,12 +1306,18 @@ final class TunnelManager: ObservableObject {
         case .connected:
             if connectedSince == nil { connectedSince = Date() }
             mutateDay(Self.dayKey()) { $0.sessions += 1 }
-            lastSnapshot = nil // счётчики расширения обнулились
+            lastSnapshot = nil
+            lastStatsSessionId = nil
+            startStatsPolling()
         case .disconnected, .invalid:
+            stopStatsPolling()
+            activeTGProxyKey = ""
+            activeTGProxyRttMs = 0
             // Финальный снапшот байтов — асинхронно, сколько успеем.
             Task { await recordUsageSnapshot() }
             connectedSince = nil
             lastSnapshot = nil
+            lastStatsSessionId = nil
         default:
             break
         }
@@ -1577,6 +1621,9 @@ final class TunnelManager: ObservableObject {
         }
         if !validTGProxies.isEmpty {
             config["tgProxies"] = validTGProxies as NSArray
+        }
+        if !selectedTGProxyKey.isEmpty {
+            config["selectedTGProxyKey"] = selectedTGProxyKey as NSString
         }
         config["fragmentEnabled"] = fragmentEnabled as NSNumber
         config["fragmentSplitMode"] = fragmentSplitMode as NSString

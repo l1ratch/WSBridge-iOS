@@ -41,7 +41,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Новый основной пул прокси для Telegram (FakeTLS MTProto `ee` и SOCKS5).
     private var tgProxies: [ProxyEndpoint] = []
     private var fragmentEnabled: Bool = true
-    private var fragmentSplitMode: HandshakeFragmenter.SplitMode = .normal
+    private var selectedTGProxyKey: String = ""
+    private var fragmentSplitMode: HandshakeFragmenter.SplitMode = .enhanced
     private var fragmentDelayPreset: HandshakeFragmenter.DelayPreset = .auto
     /// Отдельно включаемые устаревшие / резервные транспорты (по умолчанию выключены).
     private var legacyRelayEnabled: Bool = false
@@ -188,8 +189,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             } else {
                 self?.fragmentEnabled = true
             }
-            let splitRaw = (proto?.providerConfiguration?["fragmentSplitMode"] as? String) ?? "normal"
-            self?.fragmentSplitMode = HandshakeFragmenter.SplitMode(rawValue: splitRaw) ?? .normal
+            self?.selectedTGProxyKey = (proto?.providerConfiguration?["selectedTGProxyKey"] as? String) ?? ""
+            let splitRaw = (proto?.providerConfiguration?["fragmentSplitMode"] as? String) ?? "enhanced"
+            self?.fragmentSplitMode = HandshakeFragmenter.SplitMode.parse(splitRaw)
             let delayRaw = (proto?.providerConfiguration?["fragmentDelay"] as? String) ?? "auto"
             self?.fragmentDelayPreset = HandshakeFragmenter.DelayPreset(rawValue: delayRaw) ?? .auto
             // Устаревшие / резервные опции (выключены по умолчанию).
@@ -405,6 +407,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             tlsFirst: tlsFirst,
             frontsDisabled: frontsDisabled,
             tgProxies: tgProxies,
+            selectedTGProxyKey: selectedTGProxyKey,
             fragmentEnabled: fragmentEnabled,
             fragmentSplitMode: fragmentSplitMode,
             fragmentDelayPreset: fragmentDelayPreset,
@@ -691,10 +694,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // остановки (stopTunnel зовёт completionHandler до дренажа).
         lwipQueue.sync {
             let json: [String: Any] = [
+                "sessionId": Int(startedAt.timeIntervalSince1970),
                 "pkts": packetCount,
                 "bytes": byteCount,
+                "txBytes": EventLog.rxBytes,
+                "wsDown": EventLog.wsDown,
                 "upBytes": EventLog.upBytes,
                 "rxBytes": EventLog.rxBytes,
+                "activeProxy": EventLog.activeProxyKey ?? "",
+                "activeProxyRtt": EventLog.activeProxyRttMs,
                 "uptime": Int(Date().timeIntervalSince(startedAt)),
                 "conns": sessions.count,
             ]

@@ -11,12 +11,20 @@ import Network
 enum HandshakeFragmenter {
     enum SplitMode: String, CaseIterable {
         case normal
-        case extreme
+        case enhanced
+
+        static func parse(_ raw: String?) -> SplitMode {
+            switch raw?.lowercased() {
+            case "normal": return .normal
+            case "enhanced", "extreme": return .enhanced
+            default: return .enhanced
+            }
+        }
 
         var title: String {
             switch self {
             case .normal: return "Обычный"
-            case .extreme: return "Экстремальный"
+            case .enhanced: return "Улучшенный"
             }
         }
     }
@@ -75,7 +83,7 @@ enum HandshakeFragmenter {
     }
 
     static func splitTLSClientHelloChunks(_ data: Data, mode: SplitMode) -> [Data] {
-        guard mode == .extreme, data.count >= 12 else {
+        guard mode == .enhanced, data.count >= 12 else {
             let (p1, p2) = splitTLSClientHello(data)
             return p2.isEmpty ? [p1] : [p1, p2]
         }
@@ -102,7 +110,7 @@ enum HandshakeFragmenter {
     }
 
     static func splitSOCKS5ConnectChunks(_ data: Data, mode: SplitMode) -> [Data] {
-        guard mode == .extreme, data.count >= 6 else {
+        guard mode == .enhanced, data.count >= 6 else {
             let (p1, p2) = splitSOCKS5Connect(data)
             return p2.isEmpty ? [p1] : [p1, p2]
         }
@@ -110,10 +118,11 @@ enum HandshakeFragmenter {
         let neededCuts = targetChunks - 1
         var cuts = Set<Int>()
         let firstMax = min(4, data.count - 1)
-        cuts.insert(Int.random(in: 2...firstMax))
+        let firstCut = Int.random(in: 2...firstMax)
+        cuts.insert(firstCut)
         var tries = 0
-        while cuts.count < neededCuts && tries < 32 {
-            cuts.insert(Int.random(in: 1..<data.count))
+        while cuts.count < neededCuts && firstCut + 1 < data.count && tries < 32 {
+            cuts.insert(Int.random(in: (firstCut + 1)..<data.count))
             tries += 1
         }
         return slice(data, cuts: cuts.sorted())
@@ -174,7 +183,7 @@ enum HandshakeFragmenter {
                     completion(nil)
                     return
                 }
-                let delay = (splitMode == .extreme)
+                let delay = (splitMode == .enhanced)
                     ? delayPreset.extremeDelayMs()
                     : delayPreset.delayMs(forSOCKS5: forSOCKS5)
                 queue.asyncAfter(deadline: .now() + .milliseconds(max(0, delay))) {
